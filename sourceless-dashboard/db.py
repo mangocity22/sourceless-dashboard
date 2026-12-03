@@ -60,10 +60,13 @@ USER_COLUMNS = frozenset(
         "created_at",
         "created_by",
         "last_login",
+        "totp_secret",
+        "totp_enabled",
+        "recovery_codes",
     }
 )
 
-USER_BOOL_COLUMNS = frozenset({"active", "protected"})
+USER_BOOL_COLUMNS = frozenset({"active", "protected", "totp_enabled"})
 
 
 def _load_json_safe(filepath, expected_type):
@@ -357,9 +360,15 @@ class DashboardStore:
                     protected SMALLINT NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT '',
                     created_by TEXT NOT NULL DEFAULT 'system',
-                    last_login TEXT NOT NULL DEFAULT ''
+                    last_login TEXT NOT NULL DEFAULT '',
+                    totp_secret TEXT NOT NULL DEFAULT '',
+                    totp_enabled SMALLINT NOT NULL DEFAULT 0,
+                    recovery_codes TEXT NOT NULL DEFAULT '[]'
                 );
                 """,
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled SMALLINT NOT NULL DEFAULT 0;",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_codes TEXT NOT NULL DEFAULT '[]';",
                 """
                 CREATE TABLE IF NOT EXISTS audit_log (
                     seq BIGSERIAL PRIMARY KEY,
@@ -468,7 +477,10 @@ class DashboardStore:
                     protected INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT '',
                     created_by TEXT NOT NULL DEFAULT 'system',
-                    last_login TEXT NOT NULL DEFAULT ''
+                    last_login TEXT NOT NULL DEFAULT '',
+                    totp_secret TEXT NOT NULL DEFAULT '',
+                    totp_enabled INTEGER NOT NULL DEFAULT 0,
+                    recovery_codes TEXT NOT NULL DEFAULT '[]'
                 );
 
                 CREATE TABLE IF NOT EXISTS audit_log (
@@ -526,6 +538,22 @@ class DashboardStore:
             if "organization" not in cols:
                 conn.execute(
                     "ALTER TABLE clients ADD COLUMN organization TEXT NOT NULL DEFAULT '';"
+                )
+            ucols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(users);").fetchall()
+            }
+            if "totp_secret" not in ucols:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT '';"
+                )
+            if "totp_enabled" not in ucols:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "recovery_codes" not in ucols:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]';"
                 )
 
     def migrate_from_sqlite(self, sqlite_path):
@@ -850,6 +878,7 @@ class DashboardStore:
     # --- USERS ---
     @staticmethod
     def _row_to_user(row):
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
         return {
             "username": row["username"],
             "full_name": row["full_name"],
@@ -860,6 +889,9 @@ class DashboardStore:
             "created_at": row["created_at"],
             "created_by": row["created_by"],
             "last_login": row["last_login"],
+            "totp_secret": row["totp_secret"] if "totp_secret" in keys else "",
+            "totp_enabled": bool(row["totp_enabled"]) if "totp_enabled" in keys else False,
+            "recovery_codes": row["recovery_codes"] if "recovery_codes" in keys else "[]",
         }
 
     def get_user(self, username):
@@ -882,8 +914,9 @@ class DashboardStore:
                 """
                 INSERT INTO users (
                     username, full_name, role, password_hash, active,
-                    protected, created_at, created_by, last_login
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    protected, created_at, created_by, last_login,
+                    totp_secret, totp_enabled, recovery_codes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(username) DO UPDATE SET
                     full_name = excluded.full_name,
                     role = excluded.role,
@@ -892,7 +925,10 @@ class DashboardStore:
                     protected = excluded.protected,
                     created_at = excluded.created_at,
                     created_by = excluded.created_by,
-                    last_login = excluded.last_login;
+                    last_login = excluded.last_login,
+                    totp_secret = excluded.totp_secret,
+                    totp_enabled = excluded.totp_enabled,
+                    recovery_codes = excluded.recovery_codes;
                 """,
                 (
                     username,
@@ -904,6 +940,9 @@ class DashboardStore:
                     str(data.get("created_at", "")),
                     str(data.get("created_by", "system") or "system"),
                     str(data.get("last_login", "")),
+                    str(data.get("totp_secret", "") or ""),
+                    _to_int_flag(data.get("totp_enabled", False), 0),
+                    str(data.get("recovery_codes", "[]") or "[]"),
                 ),
             )
 

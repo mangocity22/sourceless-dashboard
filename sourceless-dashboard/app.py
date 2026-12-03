@@ -22,6 +22,15 @@ if BASE_DIR not in sys.path:
 
 from db import DashboardStore
 from redis_cache import FleetRedisCache
+from totp_auth import (
+    build_otpauth_uri,
+    generate_recovery_codes,
+    generate_totp_secret,
+    hash_recovery_codes,
+    render_qr_svg,
+    verify_and_consume_recovery_code,
+    verify_totp,
+)
 
 ENV_FILE = "/etc/sourceless-dashboard.env"
 
@@ -77,6 +86,8 @@ if ADMIN_PASS_RAW == "Sourceless2026!":
 
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
+TOTP_PENDING_TTL_SECONDS = 600
 
 # Directory & File Paths
 DATA_DIR = "/opt/sourceless-dashboard" if os.path.isdir("/opt/sourceless-dashboard") else BASE_DIR
@@ -241,6 +252,9 @@ def seed_primary_admin():
                 "created_at": existing.get("created_at", get_local_time()) if existing else get_local_time(),
                 "created_by": "system",
                 "last_login": existing.get("last_login", "") if existing else "",
+                "totp_secret": existing.get("totp_secret", "") if existing else "",
+                "totp_enabled": existing.get("totp_enabled", False) if existing else False,
+                "recovery_codes": existing.get("recovery_codes", "[]") if existing else "[]",
             }
         )
 
@@ -518,6 +532,44 @@ def legacy_login():
     abort(404)
 
 
+def _pending_2fa_user():
+    uname = session.get("pending_2fa_user")
+    ts = float(session.get("pending_2fa_ts") or 0.0)
+    if not uname or (time.time() - ts) > TOTP_PENDING_TTL_SECONDS:
+        for k in ("pending_2fa_user", "pending_2fa_name", "pending_2fa_role", "pending_2fa_ts", "pending_totp_secret"):
+            session.pop(k, None)
+        return None
+    return uname
+
+
+def _complete_2fa_login(user_rec, client_ip, method_label="totp"):
+    username = user_rec["username"]
+    display_name = user_rec.get("full_name") or username
+    role = user_rec.get("role", "support")
+    with store.write_tx():
+        store.update_user_fields(username, last_login=get_local_time())
+    for k in ("pending_2fa_user", "pending_2fa_name", "pending_2fa_role", "pending_2fa_ts", "pending_totp_secret"):
+        session.pop(k, None)
+    session["logged_in"] = True
+    session.permanent = True
+    session["username"] = username
+    session["display_name"] = display_name
+    session["role"] = role
+    session["csrf_token"] = secrets.token_hex(32)
+    append_audit(
+        "operator_login",
+        "CONSOLE",
+        "Console",
+        client_ip,
+        f"Operator '{username}' ({role}) authenticated via {method_label}",
+        "ok",
+        category="auth",
+        actor=username,
+        actor_name=display_name,
+        actor_role=role,
+    )
+
+
 @app.route(LOGIN_GATE_ROUTE, methods=["GET", "POST"])
 def login():
     client_ip = get_client_ip()
@@ -539,36 +591,25 @@ def login():
         else:
             user_input = (request.form.get("username") or "").strip()
             pass_input = request.form.get("password") or ""
-            with store.write_tx():
-                user_rec = store.get_user(user_input)
-                valid_user = bool(
-                    user_rec
-                    and user_rec.get("active", True)
-                    and check_password_hash(user_rec.get("password_hash", ""), pass_input)
-                )
-                if valid_user:
-                    store.update_user_fields(user_rec["username"], last_login=get_local_time())
+            user_rec = store.get_user(user_input)
+            valid_user = bool(
+                user_rec
+                and user_rec.get("active", True)
+                and check_password_hash(user_rec.get("password_hash", ""), pass_input)
+            )
 
             if valid_user:
                 reset_failed_attempts(client_ip)
-                session["logged_in"] = True
-                session["username"] = user_rec["username"]
-                session["display_name"] = user_rec.get("full_name") or user_rec["username"]
-                session["role"] = user_rec.get("role", "support")
+                session.clear()
+                session["pending_2fa_user"] = user_rec["username"]
+                session["pending_2fa_name"] = user_rec.get("full_name") or user_rec["username"]
+                session["pending_2fa_role"] = user_rec.get("role", "support")
+                session["pending_2fa_ts"] = time.time()
                 session["csrf_token"] = secrets.token_hex(32)
-                append_audit(
-                    "operator_login",
-                    "CONSOLE",
-                    "Console",
-                    client_ip,
-                    f"Operator '{user_rec['username']}' ({session['role']}) authenticated",
-                    "ok",
-                    category="auth",
-                    actor=user_rec["username"],
-                    actor_name=session["display_name"],
-                    actor_role=session["role"],
-                )
-                return redirect(url_for("dashboard"))
+                if user_rec.get("totp_enabled") and user_rec.get("totp_secret"):
+                    return redirect(url_for("totp_verify"))
+                session["pending_totp_secret"] = generate_totp_secret()
+                return redirect(url_for("totp_setup"))
 
             record_failed_attempt(client_ip)
             append_audit(
@@ -586,6 +627,159 @@ def login():
             error = "Invalid username, passphrase, or disabled account."
 
     return render_template("login.html", error=error, csrf_token=csrf_token, logo_svg=SOURCELESS_LOGO_SVG)
+
+
+@app.route("/auth/2fa/setup", methods=["GET", "POST"])
+def totp_setup():
+    pending_user = _pending_2fa_user()
+    if not pending_user:
+        return redirect(LOGIN_GATE_ROUTE)
+
+    user_rec = store.get_user(pending_user)
+    if not user_rec or not user_rec.get("active", True):
+        session.clear()
+        return redirect(LOGIN_GATE_ROUTE)
+    if user_rec.get("totp_enabled") and user_rec.get("totp_secret"):
+        return redirect(url_for("totp_verify"))
+
+    secret = session.get("pending_totp_secret") or generate_totp_secret()
+    session["pending_totp_secret"] = secret
+    csrf_token = get_csrf_token()
+    otpauth_uri = build_otpauth_uri(secret, pending_user)
+    qr_svg = render_qr_svg(otpauth_uri)
+    manual_secret = " ".join(secret[i : i + 4] for i in range(0, len(secret), 4))
+    error = None
+
+    if request.method == "POST":
+        form_csrf = request.form.get("csrf_token", "")
+        code = (request.form.get("code") or "").strip()
+        if not form_csrf or not secrets.compare_digest(csrf_token, form_csrf):
+            error = "Security token mismatch. Please refresh and try again."
+        elif not verify_totp(secret, code):
+            error = "Invalid 6-digit authenticator code. Verify your device clock is synchronized."
+        else:
+            raw_codes = generate_recovery_codes(8)
+            hashed_json = hash_recovery_codes(raw_codes)
+            with store.write_tx():
+                store.update_user_fields(
+                    pending_user,
+                    totp_secret=secret,
+                    totp_enabled=True,
+                    recovery_codes=hashed_json,
+                )
+                append_audit(
+                    "operator_2fa_enabled",
+                    "CONSOLE",
+                    "Console",
+                    get_client_ip(),
+                    f"Operator '{pending_user}' enrolled mandatory TOTP 2FA",
+                    "ok",
+                    category="auth",
+                    actor=pending_user,
+                    actor_name=user_rec.get("full_name") or pending_user,
+                    actor_role=user_rec.get("role", "support"),
+                )
+            _complete_2fa_login(user_rec, get_client_ip(), method_label="2FA setup")
+            return render_template(
+                "totp_setup.html",
+                username=pending_user,
+                recovery_codes=raw_codes,
+                csrf_token=session["csrf_token"],
+                logo_svg=SOURCELESS_LOGO_SVG,
+            )
+
+    return render_template(
+        "totp_setup.html",
+        username=pending_user,
+        qr_svg=qr_svg,
+        manual_secret=manual_secret,
+        recovery_codes=None,
+        error=error,
+        csrf_token=csrf_token,
+        logo_svg=SOURCELESS_LOGO_SVG,
+    )
+
+
+@app.route("/auth/2fa/verify", methods=["GET", "POST"])
+def totp_verify():
+    pending_user = _pending_2fa_user()
+    if not pending_user:
+        return redirect(LOGIN_GATE_ROUTE)
+
+    client_ip = get_client_ip()
+    csrf_token = get_csrf_token()
+    if is_ip_blocked(client_ip):
+        return render_template(
+            "totp_verify.html",
+            username=pending_user,
+            error="Too many failed attempts. Temporarily locked out.",
+            csrf_token=csrf_token,
+            logo_svg=SOURCELESS_LOGO_SVG,
+        ), 429
+
+    user_rec = store.get_user(pending_user)
+    if not user_rec or not user_rec.get("active", True):
+        session.clear()
+        return redirect(LOGIN_GATE_ROUTE)
+    if not user_rec.get("totp_enabled") or not user_rec.get("totp_secret"):
+        session["pending_totp_secret"] = generate_totp_secret()
+        return redirect(url_for("totp_setup"))
+
+    error = None
+    if request.method == "POST":
+        form_csrf = request.form.get("csrf_token", "")
+        code = (request.form.get("code") or "").strip()
+        if not form_csrf or not secrets.compare_digest(csrf_token, form_csrf):
+            error = "Security token mismatch. Please refresh and try again."
+        elif verify_totp(user_rec["totp_secret"], code):
+            reset_failed_attempts(client_ip)
+            _complete_2fa_login(user_rec, client_ip, method_label="TOTP 2FA")
+            return redirect(url_for("dashboard"))
+        else:
+            matched_rc, updated_json = verify_and_consume_recovery_code(
+                user_rec.get("recovery_codes", "[]"), code
+            )
+            if matched_rc:
+                reset_failed_attempts(client_ip)
+                with store.write_tx():
+                    store.update_user_fields(pending_user, recovery_codes=updated_json)
+                    append_audit(
+                        "operator_recovery_code_used",
+                        "CONSOLE",
+                        "Console",
+                        client_ip,
+                        f"Operator '{pending_user}' authenticated using a single-use recovery code",
+                        "warn",
+                        category="auth",
+                        actor=pending_user,
+                        actor_name=user_rec.get("full_name") or pending_user,
+                        actor_role=user_rec.get("role", "support"),
+                    )
+                _complete_2fa_login(user_rec, client_ip, method_label="2FA recovery code")
+                return redirect(url_for("dashboard"))
+
+            record_failed_attempt(client_ip)
+            append_audit(
+                "login_2fa_failed",
+                "CONSOLE",
+                "Console",
+                client_ip,
+                f"Failed 2FA verification for operator '{pending_user}'",
+                "warn",
+                category="auth",
+                actor=pending_user,
+                actor_name=user_rec.get("full_name") or pending_user,
+                actor_role=user_rec.get("role", "support"),
+            )
+            error = "Invalid verification or recovery code."
+
+    return render_template(
+        "totp_verify.html",
+        username=pending_user,
+        error=error,
+        csrf_token=csrf_token,
+        logo_svg=SOURCELESS_LOGO_SVG,
+    )
 
 
 @app.route("/logout")
@@ -836,6 +1030,7 @@ def api_team():
                 "role": u.get("role", "support"),
                 "active": bool(u.get("active", True)),
                 "protected": bool(u.get("protected", False)),
+                "totp_enabled": bool(u.get("totp_enabled", False)),
                 "created_at": u.get("created_at", ""),
                 "created_by": u.get("created_by", ""),
                 "last_login": u.get("last_login", ""),
@@ -953,6 +1148,41 @@ def api_team_reset_password(target_user):
             target_user,
             get_client_ip(),
             f"Reset passphrase for operator '{target_user}'",
+            "warn",
+            category="team",
+            reason=reason,
+        )
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/team/reset_2fa/<target_user>", methods=["POST"])
+@login_required
+@admin_required
+@csrf_protected
+def api_team_reset_2fa(target_user):
+    data = request.get_json(silent=True) or {}
+    reason, err = require_reason(data)
+    if err:
+        return err
+
+    with store.write_tx():
+        rec = store.get_user(target_user)
+        if not rec:
+            return jsonify({"error": "Operator not found."}), 404
+        if rec.get("protected") or target_user == ADMIN_USER:
+            return jsonify({"error": "Primary administrator 2FA reset must be run via CLI on CT 104."}), 400
+        store.update_user_fields(
+            target_user,
+            totp_secret="",
+            totp_enabled=False,
+            recovery_codes="[]",
+        )
+        append_audit(
+            "operator_2fa_reset",
+            "TEAM",
+            target_user,
+            get_client_ip(),
+            f"Reset TOTP 2FA binding for operator '{target_user}'",
             "warn",
             category="team",
             reason=reason,

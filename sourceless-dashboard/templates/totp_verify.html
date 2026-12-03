@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SourceLess OS // Two-Factor Verification</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='console.css', v=asset_version) }}">
+  <style>
+    .code-input {
+      font-family: 'JetBrains Mono', monospace !important;
+      font-size: 1.15rem !important;
+      letter-spacing: 0.25em;
+      text-align: center;
+    }
+    .hint-note {
+      font-size: 0.82rem;
+      color: var(--muted);
+      line-height: 1.45;
+      margin-bottom: 14px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body class="auth-page">
+  <canvas id="sl-mesh"></canvas>
+  <div class="login-shell">
+    <div class="login-card">
+      <div class="brand-head">
+        <div class="brand-mark">{{ logo_svg | safe }}</div>
+        <h1>2FA Challenge</h1>
+        <div class="brand-sub"><span class="dot-live"></span> Verifying @{{ username }}</div>
+      </div>
+
+      {% if error %}
+      <div class="error-banner">{{ error }}</div>
+      {% endif %}
+
+      <p class="hint-note">
+        Enter the 6-digit code from your authenticator app, or a single-use recovery code (<code>XXXX-XXXX</code>).
+      </p>
+
+      <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="totpCode">Verification or Recovery Code</label>
+          <input id="totpCode" class="code-input" type="text" name="code" autocomplete="one-time-code" maxlength="12" placeholder="000000" required autofocus>
+        </div>
+        <button type="submit" class="btn-submit">Unlock Fleet Console</button>
+      </form>
+      <div class="gate-foot"><a href="/logout" style="color: var(--muted); text-decoration: none;">Cancel &amp; Return to Login</a></div>
+    </div>
+  </div>
+  <script src="{{ url_for('static', filename='mesh.js', v=asset_version) }}" defer></script>
+</body>
+</html>

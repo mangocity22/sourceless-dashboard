@@ -628,13 +628,19 @@
             </div>
           </td>
           <td><span class="role-tag ${escapeHtml(m.role)}">${escapeHtml(m.role)}</span></td>
-          <td>${m.active ? '<span class="badge badge-secure">Active</span>' : '<span class="badge badge-alert">Disabled</span>'}</td>
+          <td>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              ${m.active ? '<span class="badge badge-secure">Active</span>' : '<span class="badge badge-alert">Disabled</span>'}
+              ${m.totp_enabled ? '<span class="badge badge-secure">2FA On</span>' : '<span class="badge badge-warn">2FA Pending</span>'}
+            </div>
+          </td>
           <td style="font-family:'JetBrains Mono',monospace;font-size:0.78rem;color:var(--muted);">${escapeHtml(m.last_login || 'Never')}</td>
           <td>
             <div class="actions-row">
               ${m.protected ? '<span class="host-sub">Primary Env Admin</span>' : `
                 <button class="btn btn-warn" type="button" data-team-action="toggle" data-user="${escapeHtml(m.username)}">${m.active ? 'Disable' : 'Enable'}</button>
                 <button class="btn btn-ghost" type="button" data-team-action="reset_pw" data-user="${escapeHtml(m.username)}">Reset Password</button>
+                ${m.totp_enabled ? `<button class="btn btn-ghost" type="button" data-team-action="reset_2fa" data-user="${escapeHtml(m.username)}">Reset 2FA</button>` : ''}
                 <button class="btn btn-danger" type="button" data-team-action="delete" data-user="${escapeHtml(m.username)}">Delete</button>
               `}
             </div>
@@ -1139,6 +1145,17 @@
         onSubmit: async (reason, password) => {
           const ok = await postAdmin('/api/team/reset_password/' + encodeURIComponent(targetUser), { password, reason });
           if (ok) { showToast('Passphrase updated'); fetchTeamMembers(); }
+        }
+      });
+    } else if (action === 'reset_2fa') {
+      openActionModal({
+        title: `Reset 2FA Authenticator (@${targetUser})`,
+        message: `Clear the 2FA secret and recovery codes for @${targetUser}. They will be forced to set up a new authenticator at next login.`,
+        confirmLabel: 'Reset 2FA',
+        danger: true,
+        onSubmit: async (reason) => {
+          const ok = await postAdmin('/api/team/reset_2fa/' + encodeURIComponent(targetUser), { reason });
+          if (ok) { showToast('Operator 2FA reset'); fetchTeamMembers(); }
         }
       });
     } else if (action === 'delete') {

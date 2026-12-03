@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SourceLess OS // 2FA Setup</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='console.css', v=asset_version) }}">
+  <style>
+    .totp-shell { max-width: 480px; }
+    .qr-wrap {
+      display: flex;
+      justify-content: center;
+      margin: 14px 0 12px;
+    }
+    .qr-box {
+      background: #ffffff;
+      padding: 12px;
+      border-radius: 14px;
+      display: inline-flex;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    }
+    .qr-box svg { width: 176px; height: 176px; display: block; }
+    .secret-box {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.84rem;
+      letter-spacing: 0.08em;
+      text-align: center;
+      background: rgba(8, 11, 20, 0.9);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: var(--lime);
+      word-break: break-all;
+      margin-bottom: 14px;
+    }
+    .code-input {
+      font-family: 'JetBrains Mono', monospace !important;
+      font-size: 1.2rem !important;
+      letter-spacing: 0.35em;
+      text-align: center;
+    }
+    .recovery-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin: 14px 0 18px;
+    }
+    .recovery-item {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.86rem;
+      text-align: center;
+      padding: 9px 10px;
+      border-radius: 9px;
+      background: rgba(8, 11, 20, 0.92);
+      border: 1px solid rgba(167, 255, 82, 0.25);
+      color: #E8ECFF;
+    }
+    .hint-note {
+      font-size: 0.82rem;
+      color: var(--muted);
+      line-height: 1.45;
+      margin-bottom: 12px;
+    }
+    .btn-row { display: flex; gap: 10px; }
+    .btn-row .btn-submit { flex: 1; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+    .btn-alt {
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: var(--text);
+      border-radius: 11px;
+      padding: 12px 16px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body class="auth-page">
+  <canvas id="sl-mesh"></canvas>
+  <div class="login-shell totp-shell">
+    <div class="login-card">
+      <div class="brand-head">
+        <div class="brand-mark">{{ logo_svg | safe }}</div>
+        {% if recovery_codes %}
+        <h1>Save Recovery Codes</h1>
+        <div class="brand-sub"><span class="dot-live"></span> 2FA Activated for @{{ username }}</div>
+        {% else %}
+        <h1>Configure Mandatory 2FA</h1>
+        <div class="brand-sub"><span class="dot-live"></span> Authenticator Binding for @{{ username }}</div>
+        {% endif %}
+      </div>
+
+      {% if error %}
+      <div class="error-banner">{{ error }}</div>
+      {% endif %}
+
+      {% if recovery_codes %}
+      <p class="hint-note">
+        Store these 8 single-use emergency codes in your password manager now. They will <strong>not</strong> be shown again.
+      </p>
+      <div class="recovery-grid" id="recoveryGrid">
+        {% for rc in recovery_codes %}
+        <div class="recovery-item">{{ rc }}</div>
+        {% endfor %}
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn-alt" id="copyRecoveryBtn">Copy Codes</button>
+        <a href="/" class="btn-submit">Continue to Fleet Console</a>
+      </div>
+      <script>
+        document.getElementById('copyRecoveryBtn')?.addEventListener('click', async () => {
+          const codes = Array.from(document.querySelectorAll('#recoveryGrid .recovery-item')).map(el => el.textContent.trim()).join('\n');
+          try {
+            await navigator.clipboard.writeText(codes);
+            document.getElementById('copyRecoveryBtn').textContent = 'Copied!';
+          } catch (e) {}
+        });
+      </script>
+      {% else %}
+      <p class="hint-note">
+        Scan this QR code with Google Authenticator, Bitwarden, or Authy (or enter the manual setup key below), then confirm with a 6-digit code.
+      </p>
+      {% if qr_svg %}
+      <div class="qr-wrap">
+        <div class="qr-box">{{ qr_svg | safe }}</div>
+      </div>
+      {% endif %}
+      <div class="secret-box">{{ manual_secret }}</div>
+
+      <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="totpCode">6-Digit Authenticator Code</label>
+          <input id="totpCode" class="code-input" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="000000" required autofocus>
+        </div>
+        <button type="submit" class="btn-submit">Verify &amp; Activate 2FA</button>
+      </form>
+      {% endif %}
+
+      <div class="gate-foot">TOTP RFC 6238 • OFFLINE HARDWARE-GRADE 2FA</div>
+    </div>
+  </div>
+  <script src="{{ url_for('static', filename='mesh.js', v=asset_version) }}" defer></script>
+</body>
+</html>
