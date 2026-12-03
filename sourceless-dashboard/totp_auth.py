@@ -173,6 +173,7 @@ def _cli_main():
             totp_secret="",
             totp_enabled=False,
             recovery_codes="[]",
+            session_version=int(rec.get("session_version") or 1) + 1,
         )
         print(f"2FA reset complete for '{args.reset_user}'. Next login will require fresh 2FA setup.")
     finally:

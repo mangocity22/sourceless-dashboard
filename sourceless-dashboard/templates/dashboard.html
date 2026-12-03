@@ -32,17 +32,15 @@
       </div>
 
       <div class="topbar-actions">
-        <div class="key-pill">
-          <span class="lbl">Support Key (UTC)</span>
-          <span class="val" id="supportKeyVal">{{ support_key }}</span>
-          <button class="btn-mini-copy" type="button" id="copyKeyBtn">Copy</button>
-        </div>
         <div class="operator-pill">
           <span>{{ current_user.display_name }}</span>
           <span class="role-tag {{ current_user.role }}">{{ current_user.role }}</span>
         </div>
         <button class="btn-chip sound-toggle" type="button" id="soundToggleBtn" title="Toggle live alert sounds">Alerts: On</button>
-        <a href="/logout" class="btn-chip danger">Logout</a>
+        <form method="POST" action="/logout" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn-chip danger">Logout</button>
+        </form>
       </div>
     </header>
 
@@ -298,6 +296,23 @@
           <button class="btn btn-warn" type="button" id="cmdRebootBtn">Reboot Device</button>
           <button class="btn btn-ghost" type="button" id="cmdStableBtn">Switch to Stable</button>
           <button class="btn btn-ghost" type="button" id="cmdTestingBtn">Switch to Testing</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-lbl">Offline Support Unlock Key</div>
+        <div class="cmd-grid">
+          <button class="btn btn-warn" type="button" id="revealUnlockKeyBtn">Reveal 1-Hour Unlock Key</button>
+          {% if current_user.role == 'admin' %}
+          <button class="btn btn-ghost" type="button" id="rotateUnlockKeyBtn">Rotate Unlock Secret</button>
+          {% endif %}
+        </div>
+        <div class="key-pill" id="unlockKeyRevealBox" style="margin-top:10px;width:100%;justify-content:space-between;" hidden>
+          <div>
+            <div class="val" id="revealedUnlockKeyVal">—</div>
+            <div class="lbl" id="revealedUnlockKeyMeta" style="font-size:0.74rem;margin-top:2px;"></div>
+          </div>
+          <button class="btn-mini-copy" type="button" id="copyRevealedUnlockBtn">Copy</button>
         </div>
       </div>
 

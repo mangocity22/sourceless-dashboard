@@ -43,6 +43,9 @@ CLIENT_COLUMNS = frozenset(
         "disk_percent",
         "uptime",
         "token",
+        "unlock_secret",
+        "unlock_secret_version",
+        "unlock_secret_synced_version",
     }
 )
 
@@ -63,6 +66,7 @@ USER_COLUMNS = frozenset(
         "totp_secret",
         "totp_enabled",
         "recovery_codes",
+        "session_version",
     }
 )
 
@@ -344,9 +348,15 @@ class DashboardStore:
                     ram_percent INTEGER,
                     disk_percent INTEGER,
                     uptime TEXT NOT NULL DEFAULT '',
-                    token TEXT NOT NULL DEFAULT ''
+                    token TEXT NOT NULL DEFAULT '',
+                    unlock_secret TEXT NOT NULL DEFAULT '',
+                    unlock_secret_version INTEGER NOT NULL DEFAULT 0,
+                    unlock_secret_synced_version INTEGER NOT NULL DEFAULT 0
                 );
                 """,
+                "ALTER TABLE clients ADD COLUMN IF NOT EXISTS unlock_secret TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE clients ADD COLUMN IF NOT EXISTS unlock_secret_version INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE clients ADD COLUMN IF NOT EXISTS unlock_secret_synced_version INTEGER NOT NULL DEFAULT 0;",
                 "CREATE INDEX IF NOT EXISTS idx_clients_last_seen_ts ON clients(last_seen_ts);",
                 "CREATE INDEX IF NOT EXISTS idx_clients_support_state ON clients(support_state);",
                 "CREATE INDEX IF NOT EXISTS idx_clients_organization ON clients(organization);",
@@ -363,12 +373,14 @@ class DashboardStore:
                     last_login TEXT NOT NULL DEFAULT '',
                     totp_secret TEXT NOT NULL DEFAULT '',
                     totp_enabled SMALLINT NOT NULL DEFAULT 0,
-                    recovery_codes TEXT NOT NULL DEFAULT '[]'
+                    recovery_codes TEXT NOT NULL DEFAULT '[]',
+                    session_version INTEGER NOT NULL DEFAULT 1
                 );
                 """,
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret TEXT NOT NULL DEFAULT '';",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled SMALLINT NOT NULL DEFAULT 0;",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_codes TEXT NOT NULL DEFAULT '[]';",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;",
                 """
                 CREATE TABLE IF NOT EXISTS audit_log (
                     seq BIGSERIAL PRIMARY KEY,
@@ -461,7 +473,10 @@ class DashboardStore:
                     ram_percent INTEGER,
                     disk_percent INTEGER,
                     uptime TEXT NOT NULL DEFAULT '',
-                    token TEXT NOT NULL DEFAULT ''
+                    token TEXT NOT NULL DEFAULT '',
+                    unlock_secret TEXT NOT NULL DEFAULT '',
+                    unlock_secret_version INTEGER NOT NULL DEFAULT 0,
+                    unlock_secret_synced_version INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_clients_last_seen_ts ON clients(last_seen_ts);
@@ -480,7 +495,8 @@ class DashboardStore:
                     last_login TEXT NOT NULL DEFAULT '',
                     totp_secret TEXT NOT NULL DEFAULT '',
                     totp_enabled INTEGER NOT NULL DEFAULT 0,
-                    recovery_codes TEXT NOT NULL DEFAULT '[]'
+                    recovery_codes TEXT NOT NULL DEFAULT '[]',
+                    session_version INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE TABLE IF NOT EXISTS audit_log (
@@ -539,6 +555,18 @@ class DashboardStore:
                 conn.execute(
                     "ALTER TABLE clients ADD COLUMN organization TEXT NOT NULL DEFAULT '';"
                 )
+            if "unlock_secret" not in cols:
+                conn.execute(
+                    "ALTER TABLE clients ADD COLUMN unlock_secret TEXT NOT NULL DEFAULT '';"
+                )
+            if "unlock_secret_version" not in cols:
+                conn.execute(
+                    "ALTER TABLE clients ADD COLUMN unlock_secret_version INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "unlock_secret_synced_version" not in cols:
+                conn.execute(
+                    "ALTER TABLE clients ADD COLUMN unlock_secret_synced_version INTEGER NOT NULL DEFAULT 0;"
+                )
             ucols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(users);").fetchall()
@@ -554,6 +582,10 @@ class DashboardStore:
             if "recovery_codes" not in ucols:
                 conn.execute(
                     "ALTER TABLE users ADD COLUMN recovery_codes TEXT NOT NULL DEFAULT '[]';"
+                )
+            if "session_version" not in ucols:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;"
                 )
 
     def migrate_from_sqlite(self, sqlite_path):
@@ -725,6 +757,7 @@ class DashboardStore:
     # --- CLIENTS ---
     @staticmethod
     def _row_to_client(row):
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
         return {
             "hostname": row["hostname"],
             "client_name": row["client_name"],
@@ -752,6 +785,9 @@ class DashboardStore:
             "disk_percent": row["disk_percent"],
             "uptime": row["uptime"],
             "token": row["token"],
+            "unlock_secret": row["unlock_secret"] if "unlock_secret" in keys else "",
+            "unlock_secret_version": int(row["unlock_secret_version"] or 0) if "unlock_secret_version" in keys else 0,
+            "unlock_secret_synced_version": int(row["unlock_secret_synced_version"] or 0) if "unlock_secret_synced_version" in keys else 0,
         }
 
     def get_client(self, hwid):
@@ -774,13 +810,15 @@ class DashboardStore:
                     last_seen, last_seen_ts, pending_reinstate, rustdesk_id, rustdesk_pw,
                     support_state, support_updated_ts, pending_cmd, allow_reenroll, revoked,
                     os_version, update_channel, update_status, selinux, lockdown,
-                    yara_active, ram_percent, disk_percent, uptime, token
+                    yara_active, ram_percent, disk_percent, uptime, token,
+                    unlock_secret, unlock_secret_version, unlock_secret_synced_version
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?
                 )
                 ON CONFLICT(hwid) DO UPDATE SET
                     hostname = excluded.hostname,
@@ -808,7 +846,10 @@ class DashboardStore:
                     ram_percent = excluded.ram_percent,
                     disk_percent = excluded.disk_percent,
                     uptime = excluded.uptime,
-                    token = excluded.token;
+                    token = excluded.token,
+                    unlock_secret = excluded.unlock_secret,
+                    unlock_secret_version = excluded.unlock_secret_version,
+                    unlock_secret_synced_version = excluded.unlock_secret_synced_version;
                 """,
                 (
                     hwid,
@@ -838,6 +879,9 @@ class DashboardStore:
                     _to_nullable_int(data.get("disk_percent")),
                     str(data.get("uptime", "")),
                     str(data.get("token", "")),
+                    str(data.get("unlock_secret", "") or ""),
+                    int(data.get("unlock_secret_version") or 0),
+                    int(data.get("unlock_secret_synced_version") or 0),
                 ),
             )
 
@@ -854,6 +898,8 @@ class DashboardStore:
                 values.append(_to_int_flag(val))
             elif col in ("ram_percent", "disk_percent"):
                 values.append(_to_nullable_int(val))
+            elif col in ("unlock_secret_version", "unlock_secret_synced_version"):
+                values.append(int(val or 0))
             elif col in ("last_seen_ts", "support_updated_ts"):
                 values.append(float(val or 0.0))
             else:
@@ -892,6 +938,7 @@ class DashboardStore:
             "totp_secret": row["totp_secret"] if "totp_secret" in keys else "",
             "totp_enabled": bool(row["totp_enabled"]) if "totp_enabled" in keys else False,
             "recovery_codes": row["recovery_codes"] if "recovery_codes" in keys else "[]",
+            "session_version": int(row["session_version"] or 1) if "session_version" in keys else 1,
         }
 
     def get_user(self, username):
@@ -915,8 +962,8 @@ class DashboardStore:
                 INSERT INTO users (
                     username, full_name, role, password_hash, active,
                     protected, created_at, created_by, last_login,
-                    totp_secret, totp_enabled, recovery_codes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    totp_secret, totp_enabled, recovery_codes, session_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(username) DO UPDATE SET
                     full_name = excluded.full_name,
                     role = excluded.role,
@@ -928,7 +975,8 @@ class DashboardStore:
                     last_login = excluded.last_login,
                     totp_secret = excluded.totp_secret,
                     totp_enabled = excluded.totp_enabled,
-                    recovery_codes = excluded.recovery_codes;
+                    recovery_codes = excluded.recovery_codes,
+                    session_version = excluded.session_version;
                 """,
                 (
                     username,
@@ -943,6 +991,7 @@ class DashboardStore:
                     str(data.get("totp_secret", "") or ""),
                     _to_int_flag(data.get("totp_enabled", False), 0),
                     str(data.get("recovery_codes", "[]") or "[]"),
+                    int(data.get("session_version") or 1),
                 ),
             )
 
@@ -957,6 +1006,8 @@ class DashboardStore:
             assignments.append(f"{col} = ?")
             if col in USER_BOOL_COLUMNS:
                 values.append(_to_int_flag(val))
+            elif col == "session_version":
+                values.append(int(val or 1))
             else:
                 values.append("" if val is None else str(val))
         values.append(username)

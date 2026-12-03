@@ -240,10 +240,20 @@
     setTimeout(() => (cfg.askPassword ? pwInput : reasonInput).focus(), 60);
   }
 
+  function resetUnlockRevealBox() {
+    const box = document.getElementById('unlockKeyRevealBox');
+    const val = document.getElementById('revealedUnlockKeyVal');
+    const meta = document.getElementById('revealedUnlockKeyMeta');
+    if (box) box.hidden = true;
+    if (val) val.textContent = '—';
+    if (meta) meta.textContent = '';
+  }
+
   function closeAllOverlays() {
     document.getElementById('backdrop').classList.remove('open');
     document.getElementById('deviceDrawer').classList.remove('open');
     document.getElementById('confirmModal').classList.remove('open');
+    resetUnlockRevealBox();
     pendingModalCfg = null;
   }
 
@@ -303,6 +313,7 @@
     const info = fleetData.clienti[hwid];
     if (!info) return;
     inspectedHwid = hwid;
+    resetUnlockRevealBox();
     document.getElementById('drawerTitle').textContent = info.client_name || info.hostname || hwid;
     document.getElementById('metaClientName').value = info.client_name || '';
     const orgEl = document.getElementById('metaOrganization');
@@ -323,6 +334,8 @@
       revBtn.className = info.revoked ? 'btn btn-support' : 'btn btn-warn';
     }
     const statusLabel = info.revoked ? 'Revoked' : (info.status === 'Integru' ? 'Intact' : (info.status === 'Inscris' ? 'Enrolled' : info.status || 'Unknown'));
+    const unlockVer = Number(info.unlock_secret_version || 0);
+    const unlockLabel = info.unlock_key_synced ? `Synced (v${unlockVer})` : `Pending Sync (v${unlockVer})`;
     box.innerHTML = `
       <span class="mk">HWID</span><span class="mv">${escapeHtml(hwid)}</span>
       <span class="mk">Hostname</span><span class="mv">${escapeHtml(info.hostname || '—')}</span>
@@ -334,6 +347,7 @@
       <span class="mk">Security</span><span class="mv">SELinux: ${escapeHtml(info.selinux || '—')} • Lockdown: ${escapeHtml(info.lockdown || '—')}</span>
       <span class="mk">Resources</span><span class="mv">RAM ${escapeHtml(info.ram_percent ?? '—')}% • Disk ${escapeHtml(info.disk_percent ?? '—')}% • Up ${escapeHtml(info.uptime || '—')}</span>
       <span class="mk">Integrity</span><span class="mv">${escapeHtml(statusLabel)}</span>
+      <span class="mk">Unlock Key</span><span class="mv">${escapeHtml(unlockLabel)}</span>
       <span class="mk">Re-enroll</span><span class="mv">${info.allow_reenroll ? 'Approved (Waiting)' : 'Locked'}</span>
     `;
   }
@@ -540,7 +554,7 @@
     return params;
   }
 
-  async function fetchAuditLog() {
+  async function fetchAuditLog(isBackgroundPoll = false) {
     const banner = document.getElementById('auditHwidBanner');
     const hwidLbl = document.getElementById('auditHwidLabel');
     if (banner && hwidLbl) {
@@ -549,7 +563,9 @@
     }
     const params = buildAuditParams();
     try {
-      const res = await fetch('/api/audit?' + params.toString(), { headers: { 'Accept': 'application/json' } });
+      const headers = { 'Accept': 'application/json' };
+      if (isBackgroundPoll) headers['X-Background-Poll'] = '1';
+      const res = await fetch('/api/audit?' + params.toString(), { headers });
       if (res.status === 401) {
         window.location.reload();
         return;
@@ -652,9 +668,11 @@
     }
   }
 
-  async function refreshDashboard() {
+  async function refreshDashboard(isBackgroundPoll = false) {
     try {
-      const res = await fetch('/api/data', { headers: { 'Accept': 'application/json' } });
+      const headers = { 'Accept': 'application/json' };
+      if (isBackgroundPoll) headers['X-Background-Poll'] = '1';
+      const res = await fetch('/api/data', { headers });
       if (res.status === 401) {
         window.location.reload();
         return;
@@ -768,10 +786,6 @@
     const tab = e.target.closest('.nav-tab');
     if (!tab) return;
     switchView(tab.getAttribute('data-view') || 'fleet');
-  });
-
-  document.getElementById('copyKeyBtn')?.addEventListener('click', (e) => {
-    copyText(document.getElementById('supportKeyVal').textContent.trim(), 'Support Key', e.currentTarget);
   });
 
   document.getElementById('soundToggleBtn')?.addEventListener('click', () => {
@@ -978,6 +992,61 @@
       onSubmit: async (reason) => {
         const ok = await postAdmin('/device_cmd/' + encodeURIComponent(target), { cmd: 'reboot_device', reason });
         if (ok) { showToast('Reboot command queued'); refreshDashboard(); }
+      }
+    });
+  });
+
+  document.getElementById('revealUnlockKeyBtn')?.addEventListener('click', () => {
+    if (!inspectedHwid) return;
+    const target = inspectedHwid;
+    openActionModal({
+      title: 'Reveal 1-Hour Offline Unlock Key',
+      message: `Generate the time-limited root unlock key for ${target}. Revealing this key is logged in the security audit trail.`,
+      confirmLabel: 'Reveal Unlock Key',
+      danger: true,
+      onSubmit: async (reason) => {
+        const res = await postAdmin('/api/device/' + encodeURIComponent(target) + '/unlock_key', { reason });
+        if (!res) return;
+        const payload = await res.json();
+        const box = document.getElementById('unlockKeyRevealBox');
+        const val = document.getElementById('revealedUnlockKeyVal');
+        const meta = document.getElementById('revealedUnlockKeyMeta');
+        if (val) val.textContent = payload.unlock_key || '—';
+        if (meta) {
+          const syncLabel = payload.synced ? 'Synced with device' : 'Pending next heartbeat sync';
+          meta.textContent = `${payload.valid_utc_hour || 'UTC'} • v${payload.version || 1} • ${syncLabel}`;
+        }
+        if (box) box.hidden = false;
+        if (!payload.synced) {
+          showToast('Key revealed (device has not synced this secret version yet)', true);
+        } else {
+          showToast('Device unlock key revealed');
+        }
+        if (inspectedHwid === target) fetchDeviceTimeline(target);
+      }
+    });
+  });
+
+  document.getElementById('copyRevealedUnlockBtn')?.addEventListener('click', (e) => {
+    const keyVal = (document.getElementById('revealedUnlockKeyVal')?.textContent || '').trim();
+    if (keyVal && keyVal !== '—') copyText(keyVal, 'Device Unlock Key', e.currentTarget);
+  });
+
+  document.getElementById('rotateUnlockKeyBtn')?.addEventListener('click', () => {
+    if (!inspectedHwid || !isAdmin) return;
+    const target = inspectedHwid;
+    openActionModal({
+      title: 'Rotate Device Unlock Secret',
+      message: `Generate a new offline unlock secret for ${target}. The new secret pushes automatically on the next device heartbeat.`,
+      confirmLabel: 'Rotate Secret',
+      danger: true,
+      onSubmit: async (reason) => {
+        const res = await postAdmin('/api/device/' + encodeURIComponent(target) + '/rotate_unlock_key', { reason });
+        if (!res) return;
+        resetUnlockRevealBox();
+        showToast('Device unlock secret rotated; queued for next sync');
+        refreshDashboard();
+        if (inspectedHwid === target) fetchDeviceTimeline(target);
       }
     });
   });
@@ -1200,8 +1269,8 @@
 
   setInterval(() => {
     if (document.hidden) return;
-    refreshDashboard();
-    if (activeView === 'audit') fetchAuditLog();
+    refreshDashboard(true);
+    if (activeView === 'audit') fetchAuditLog(true);
   }, 4000);
   refreshDashboard();
 })();

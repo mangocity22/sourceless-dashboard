@@ -38,6 +38,7 @@ class FleetRedisCache:
         self._local_lock = threading.Lock()
         self._local_snapshot_ts = 0.0
         self._local_snapshot = None
+        self._local_rl = {}
 
         if self.redis_url and _redis_pkg is not None:
             try:
@@ -203,3 +204,78 @@ class FleetRedisCache:
                 self._client.delete(self._FLEET_KEY)
             except Exception:
                 pass
+
+    @staticmethod
+    def _rl_key(bucket_key):
+        return f"sl:rl:{bucket_key}"
+
+    def check_and_incr_rate_limit(self, bucket_key, limit, window_seconds):
+        """Atomic rate limiter backed by Redis with a thread-safe in-memory fallback."""
+        limit = max(1, int(limit))
+        window_seconds = max(1, int(window_seconds))
+        if not bucket_key:
+            return True, 0, window_seconds
+        key = self._rl_key(bucket_key)
+        if self._client is not None:
+            try:
+                pipe = self._client.pipeline(transaction=True)
+                pipe.incr(key)
+                pipe.ttl(key)
+                cnt, ttl = pipe.execute()
+                cnt = int(cnt)
+                if ttl is None or int(ttl) < 0:
+                    self._client.expire(key, window_seconds)
+                    ttl = window_seconds
+                return cnt <= limit, cnt, int(ttl)
+            except Exception:
+                pass
+
+        now = time.time()
+        with self._local_lock:
+            if len(self._local_rl) > 4096:
+                expired = [k for k, (_, exp) in self._local_rl.items() if exp <= now]
+                for ek in expired:
+                    self._local_rl.pop(ek, None)
+            cnt, exp = self._local_rl.get(key, (0, 0.0))
+            if exp <= now:
+                cnt = 1
+                exp = now + window_seconds
+            else:
+                cnt += 1
+            self._local_rl[key] = (cnt, exp)
+            ttl_rem = max(1, int(exp - now))
+            return cnt <= limit, cnt, ttl_rem
+
+    def is_rate_limited(self, bucket_key, limit):
+        """Non-incrementing check whether bucket_key has reached or exceeded limit."""
+        limit = max(1, int(limit))
+        if not bucket_key:
+            return False
+        key = self._rl_key(bucket_key)
+        if self._client is not None:
+            try:
+                raw = self._client.get(key)
+                return int(raw or 0) >= limit
+            except Exception:
+                pass
+        now = time.time()
+        with self._local_lock:
+            cnt, exp = self._local_rl.get(key, (0, 0.0))
+            if exp <= now:
+                self._local_rl.pop(key, None)
+                return False
+            return cnt >= limit
+
+    def reset_rate_limit(self, bucket_key):
+        if not bucket_key:
+            return False
+        key = self._rl_key(bucket_key)
+        with self._local_lock:
+            self._local_rl.pop(key, None)
+        if self._client is not None:
+            try:
+                self._client.delete(key)
+                return True
+            except Exception:
+                return False
+        return True

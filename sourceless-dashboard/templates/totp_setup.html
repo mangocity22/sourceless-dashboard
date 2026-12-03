@@ -109,15 +109,6 @@
         <button type="button" class="btn-alt" id="copyRecoveryBtn">Copy Codes</button>
         <a href="/" class="btn-submit">Continue to Fleet Console</a>
       </div>
-      <script>
-        document.getElementById('copyRecoveryBtn')?.addEventListener('click', async () => {
-          const codes = Array.from(document.querySelectorAll('#recoveryGrid .recovery-item')).map(el => el.textContent.trim()).join('\n');
-          try {
-            await navigator.clipboard.writeText(codes);
-            document.getElementById('copyRecoveryBtn').textContent = 'Copied!';
-          } catch (e) {}
-        });
-      </script>
       {% else %}
       <p class="hint-note">
         Scan this QR code with Google Authenticator, Bitwarden, or Authy (or enter the manual setup key below), then confirm with a 6-digit code.
@@ -143,5 +134,6 @@
     </div>
   </div>
   <script src="{{ url_for('static', filename='mesh.js', v=asset_version) }}" defer></script>
+  <script src="{{ url_for('static', filename='auth-totp.js', v=asset_version) }}" defer></script>
 </body>
 </html>

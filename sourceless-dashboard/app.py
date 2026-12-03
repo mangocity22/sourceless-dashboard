@@ -1,9 +1,10 @@
-from flask import Flask, Response, render_template, request, jsonify, redirect, url_for, session, abort
+from flask import Flask, Response, render_template, request, jsonify, redirect, url_for, session, abort, g
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
 import csv
 import hashlib
+import hmac
 import io
 import os
 import re
@@ -77,7 +78,10 @@ ADMIN_USER = get_cfg("DASHBOARD_ADMIN_USER", "admin")
 ADMIN_PASS_RAW = get_cfg("DASHBOARD_ADMIN_PASS", "Sourceless2026!")
 LOGIN_GATE_ROUTE = get_cfg("LOGIN_GATE_ROUTE", "/auth-console-gate")
 CLIENT_SECRET = get_cfg("DASHBOARD_CLIENT_SECRET", "SourcelessClientAuth2026SecretKey!")
-SUPPORT_KEY_SALT = get_cfg("SUPPORT_KEY_SALT", "SourcelessSecretSalt2026")
+IDLE_TIMEOUT_SECONDS = max(300, int(get_cfg("DASHBOARD_IDLE_TIMEOUT_SECONDS", "1800")))
+REGISTER_RATE_LIMIT_MAX = max(1, int(get_cfg("REGISTER_RATE_LIMIT_MAX", "10")))
+REGISTER_RATE_LIMIT_WINDOW = max(60, int(get_cfg("REGISTER_RATE_LIMIT_WINDOW", "3600")))
+ALLOW_NEW_ENROLLMENTS = get_cfg("DASHBOARD_ALLOW_NEW_ENROLLMENTS", "1") != "0"
 
 if ADMIN_PASS_RAW == "Sourceless2026!":
     if get_cfg("DASHBOARD_STRICT_ENV", "") == "1":
@@ -85,8 +89,9 @@ if ADMIN_PASS_RAW == "Sourceless2026!":
     sys.stderr.write("[SECURITY WARNING] DASHBOARD_ADMIN_PASS is using default fallback value.\n")
 
 app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SAMESITE"] = "Strict"
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
 TOTP_PENDING_TTL_SECONDS = 600
 
 # Directory & File Paths
@@ -98,7 +103,7 @@ def compute_asset_version():
     """Return a short content hash of static assets for Cloudflare/browser cache busting."""
     h = hashlib.sha256()
     static_dir = os.path.join(BASE_DIR, "static")
-    for rel in ("console.css", "console.js", "mesh.js"):
+    for rel in ("console.css", "console.js", "mesh.js", "auth-totp.js"):
         fpath = os.path.join(static_dir, rel)
         if os.path.isfile(fpath):
             with open(fpath, "rb") as fh:
@@ -228,19 +233,33 @@ def reset_failed_attempts(ip):
     store.reset_failed_attempts(ip)
 
 
-def get_today_support_key():
-    today_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    return hashlib.sha256(f"{today_date}-{SUPPORT_KEY_SALT}".encode("utf-8")).hexdigest()[:8]
+def compute_device_unlock_key(hwid, unlock_secret, for_dt=None):
+    """Computes a 1-hour UTC rolling HMAC-SHA256 unlock key scoped strictly to one device."""
+    dt = (for_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    bucket = dt.strftime("%Y-%m-%d-%H")
+    digest = (
+        hmac.new(
+            str(unlock_secret).encode("utf-8"),
+            f"{hwid}:{bucket}".encode("utf-8"),
+            hashlib.sha256,
+        )
+        .hexdigest()[:10]
+        .upper()
+    )
+    return f"{digest[:5]}-{digest[5:]}", dt.strftime("%Y-%m-%d %H:00 UTC")
 
 
 def seed_primary_admin():
     """Ensures the primary administrator from env always exists and matches env credentials."""
     with store.write_tx():
         existing = store.get_user(ADMIN_USER)
+        session_ver = int(existing.get("session_version", 1) or 1) if existing else 1
         if existing and check_password_hash(existing.get("password_hash", ""), ADMIN_PASS_RAW):
             pwd_hash = existing["password_hash"]
         else:
             pwd_hash = generate_password_hash(ADMIN_PASS_RAW)
+            if existing:
+                session_ver += 1
         store.upsert_user(
             {
                 "username": ADMIN_USER,
@@ -255,6 +274,7 @@ def seed_primary_admin():
                 "totp_secret": existing.get("totp_secret", "") if existing else "",
                 "totp_enabled": existing.get("totp_enabled", False) if existing else False,
                 "recovery_codes": existing.get("recovery_codes", "[]") if existing else "[]",
+                "session_version": session_ver,
             }
         )
 
@@ -264,6 +284,13 @@ seed_primary_admin()
 
 def current_actor():
     if session.get("logged_in"):
+        u = getattr(g, "current_user", None)
+        if u:
+            return (
+                u.get("username", ADMIN_USER),
+                u.get("full_name") or u.get("username", ADMIN_USER),
+                u.get("role", "support"),
+            )
         return (
             session.get("username", ADMIN_USER),
             session.get("display_name", session.get("username", ADMIN_USER)),
@@ -458,20 +485,52 @@ def get_csrf_token():
     return token
 
 
+def _auth_reject(api_msg, status=401):
+    if request.path.startswith("/api/") or request.is_json or request.method == "POST":
+        return jsonify({"error": api_msg}), status
+    return redirect(LOGIN_GATE_ROUTE)
+
+
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if not session.get("logged_in"):
-            if request.path.startswith("/api/") or request.is_json or request.method == "POST":
-                return jsonify({"error": "Session expired"}), 401
-            return redirect(LOGIN_GATE_ROUTE)
+            return _auth_reject("Session expired")
+
+        now_ts = time.time()
+        last_ts = float(session.get("last_activity_ts") or 0.0)
+        if last_ts <= 0.0 or (now_ts - last_ts) > IDLE_TIMEOUT_SECONDS:
+            session.clear()
+            return _auth_reject("Session expired due to inactivity")
+
         uname = session.get("username")
         u = store.get_user(uname)
         if not u or not u.get("active", True):
             session.clear()
+            return _auth_reject("Operator account disabled")
+
+        if int(session.get("session_version") or 0) != int(u.get("session_version") or 1):
+            session.clear()
+            return _auth_reject("Session revoked")
+
+        if not u.get("totp_enabled") or not u.get("totp_secret"):
+            session.pop("logged_in", None)
+            session["pending_2fa_user"] = u["username"]
+            session["pending_2fa_name"] = u.get("full_name") or u["username"]
+            session["pending_2fa_role"] = u.get("role", "support")
+            session["pending_2fa_ts"] = now_ts
+            session["pending_totp_secret"] = generate_totp_secret()
+            session["csrf_token"] = secrets.token_hex(32)
             if request.path.startswith("/api/") or request.is_json or request.method == "POST":
-                return jsonify({"error": "Operator account disabled"}), 401
-            return redirect(LOGIN_GATE_ROUTE)
+                return jsonify({"error": "2FA enrollment required"}), 401
+            return redirect(url_for("totp_setup"))
+
+        if request.headers.get("X-Background-Poll") != "1" and (now_ts - last_ts) >= 30.0:
+            session["last_activity_ts"] = now_ts
+
+        g.current_user = u
+        session["role"] = u.get("role", "support")
+        session["display_name"] = u.get("full_name") or u["username"]
         return f(*args, **kwargs)
 
     return decorated_function
@@ -480,7 +539,8 @@ def login_required(f):
 def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if session.get("role") != "admin":
+        u = getattr(g, "current_user", None)
+        if not u or u.get("role") != "admin":
             return jsonify({"error": "Administrator privileges required for this action"}), 403
         return f(*args, **kwargs)
 
@@ -511,6 +571,18 @@ def apply_security_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
     is_https = request.is_secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
     if is_https:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -550,11 +622,14 @@ def _complete_2fa_login(user_rec, client_ip, method_label="totp"):
         store.update_user_fields(username, last_login=get_local_time())
     for k in ("pending_2fa_user", "pending_2fa_name", "pending_2fa_role", "pending_2fa_ts", "pending_totp_secret"):
         session.pop(k, None)
+    fleet_cache.reset_rate_limit(f"login_user:{username.lower()}")
     session["logged_in"] = True
     session.permanent = True
     session["username"] = username
     session["display_name"] = display_name
     session["role"] = role
+    session["session_version"] = int(user_rec.get("session_version") or 1)
+    session["last_activity_ts"] = time.time()
     session["csrf_token"] = secrets.token_hex(32)
     append_audit(
         "operator_login",
@@ -591,6 +666,15 @@ def login():
         else:
             user_input = (request.form.get("username") or "").strip()
             pass_input = request.form.get("password") or ""
+            user_rl_key = f"login_user:{user_input.lower()}" if user_input else ""
+            if user_rl_key and fleet_cache.is_rate_limited(user_rl_key, MAX_ATTEMPTS):
+                return render_template(
+                    "login.html",
+                    error="Too many failed attempts for this operator. Temporarily locked out.",
+                    csrf_token=csrf_token,
+                    logo_svg=SOURCELESS_LOGO_SVG,
+                ), 429
+
             user_rec = store.get_user(user_input)
             valid_user = bool(
                 user_rec
@@ -600,6 +684,8 @@ def login():
 
             if valid_user:
                 reset_failed_attempts(client_ip)
+                if user_rl_key:
+                    fleet_cache.reset_rate_limit(user_rl_key)
                 session.clear()
                 session["pending_2fa_user"] = user_rec["username"]
                 session["pending_2fa_name"] = user_rec.get("full_name") or user_rec["username"]
@@ -612,6 +698,8 @@ def login():
                 return redirect(url_for("totp_setup"))
 
             record_failed_attempt(client_ip)
+            if user_rl_key:
+                fleet_cache.check_and_incr_rate_limit(user_rl_key, MAX_ATTEMPTS, LOCKOUT_TIME_SECONDS)
             append_audit(
                 "login_failed",
                 "CONSOLE",
@@ -635,6 +723,20 @@ def totp_setup():
     if not pending_user:
         return redirect(LOGIN_GATE_ROUTE)
 
+    client_ip = get_client_ip()
+    user_rl_key = f"login_user:{pending_user.lower()}"
+    if is_ip_blocked(client_ip) or fleet_cache.is_rate_limited(user_rl_key, MAX_ATTEMPTS):
+        return render_template(
+            "totp_setup.html",
+            username=pending_user,
+            qr_svg="",
+            manual_secret="",
+            recovery_codes=None,
+            error="Too many failed verification attempts. Temporarily locked out.",
+            csrf_token=get_csrf_token(),
+            logo_svg=SOURCELESS_LOGO_SVG,
+        ), 429
+
     user_rec = store.get_user(pending_user)
     if not user_rec or not user_rec.get("active", True):
         session.clear()
@@ -656,8 +758,11 @@ def totp_setup():
         if not form_csrf or not secrets.compare_digest(csrf_token, form_csrf):
             error = "Security token mismatch. Please refresh and try again."
         elif not verify_totp(secret, code):
+            record_failed_attempt(client_ip)
+            fleet_cache.check_and_incr_rate_limit(user_rl_key, MAX_ATTEMPTS, LOCKOUT_TIME_SECONDS)
             error = "Invalid 6-digit authenticator code. Verify your device clock is synchronized."
         else:
+            reset_failed_attempts(client_ip)
             raw_codes = generate_recovery_codes(8)
             hashed_json = hash_recovery_codes(raw_codes)
             with store.write_tx():
@@ -671,7 +776,7 @@ def totp_setup():
                     "operator_2fa_enabled",
                     "CONSOLE",
                     "Console",
-                    get_client_ip(),
+                    client_ip,
                     f"Operator '{pending_user}' enrolled mandatory TOTP 2FA",
                     "ok",
                     category="auth",
@@ -679,7 +784,7 @@ def totp_setup():
                     actor_name=user_rec.get("full_name") or pending_user,
                     actor_role=user_rec.get("role", "support"),
                 )
-            _complete_2fa_login(user_rec, get_client_ip(), method_label="2FA setup")
+            _complete_2fa_login(user_rec, client_ip, method_label="2FA setup")
             return render_template(
                 "totp_setup.html",
                 username=pending_user,
@@ -708,7 +813,8 @@ def totp_verify():
 
     client_ip = get_client_ip()
     csrf_token = get_csrf_token()
-    if is_ip_blocked(client_ip):
+    user_rl_key = f"login_user:{pending_user.lower()}"
+    if is_ip_blocked(client_ip) or fleet_cache.is_rate_limited(user_rl_key, MAX_ATTEMPTS):
         return render_template(
             "totp_verify.html",
             username=pending_user,
@@ -759,6 +865,7 @@ def totp_verify():
                 return redirect(url_for("dashboard"))
 
             record_failed_attempt(client_ip)
+            fleet_cache.check_and_incr_rate_limit(user_rl_key, MAX_ATTEMPTS, LOCKOUT_TIME_SECONDS)
             append_audit(
                 "login_2fa_failed",
                 "CONSOLE",
@@ -782,21 +889,27 @@ def totp_verify():
     )
 
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 def logout():
+    if session.get("logged_in") or session.get("pending_2fa_user"):
+        expected = session.get("csrf_token", "")
+        provided = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token", "")
+        if not expected or not provided or not secrets.compare_digest(expected, provided):
+            return jsonify({"error": "Invalid or missing CSRF token"}), 403
     if session.get("logged_in"):
-        actor, actor_name, actor_role = current_actor()
+        uname = session.get("username", ADMIN_USER)
+        u = store.get_user(uname) or {}
         append_audit(
             "operator_logout",
             "CONSOLE",
             "Console",
             get_client_ip(),
-            f"Operator '{actor}' signed out",
+            f"Operator '{uname}' signed out",
             "info",
             category="auth",
-            actor=actor,
-            actor_name=actor_name,
-            actor_role=actor_role,
+            actor=uname,
+            actor_name=u.get("full_name") or session.get("display_name", uname),
+            actor_role=u.get("role") or session.get("role", "support"),
         )
     session.clear()
     return redirect(LOGIN_GATE_ROUTE)
@@ -805,22 +918,47 @@ def logout():
 @app.route("/")
 @login_required
 def dashboard():
+    u = g.current_user
     return render_template(
         "dashboard.html",
-        support_key=get_today_support_key(),
         csrf_token=get_csrf_token(),
         logo_svg=SOURCELESS_LOGO_SVG,
         current_user={
-            "username": session.get("username", ADMIN_USER),
-            "display_name": session.get("display_name", ADMIN_USER),
-            "role": session.get("role", "support"),
+            "username": u["username"],
+            "display_name": u.get("full_name") or u["username"],
+            "role": u.get("role", "support"),
         },
     )
 
 
 # --- HEALTH & CONSOLE DATA APIs ---
+def _is_health_privileged():
+    is_loopback = (
+        request.remote_addr in ("127.0.0.1", "::1")
+        and not request.headers.get("CF-Connecting-IP")
+        and not request.headers.get("X-Forwarded-For")
+    )
+    if is_loopback:
+        return True
+    if not session.get("logged_in"):
+        return False
+    last_ts = float(session.get("last_activity_ts") or 0.0)
+    if last_ts <= 0.0 or (time.time() - last_ts) > IDLE_TIMEOUT_SECONDS:
+        return False
+    u = store.get_user(session.get("username"))
+    return bool(
+        u
+        and u.get("active", True)
+        and u.get("totp_enabled")
+        and u.get("role") == "admin"
+        and int(session.get("session_version") or 0) == int(u.get("session_version") or 1)
+    )
+
+
 @app.route("/api/health")
 def api_health():
+    if not _is_health_privileged():
+        return jsonify({"status": "ok"}), 200
     return jsonify(
         {
             "status": "ok",
@@ -835,10 +973,11 @@ def api_health():
 @login_required
 def api_data():
     now_ts = time.time()
+    u = g.current_user
     current_user_payload = {
-        "username": session.get("username", ADMIN_USER),
-        "display_name": session.get("display_name", ADMIN_USER),
-        "role": session.get("role", "support"),
+        "username": u["username"],
+        "display_name": u.get("full_name") or u["username"],
+        "role": u.get("role", "support"),
     }
 
     cached = fleet_cache.get_fleet_snapshot()
@@ -904,10 +1043,14 @@ def api_data():
             pending_updates += 1
 
         is_live_iso = is_live_iso_hostname(info.get("hostname", ""))
-        sanitized = {k: v for k, v in info.items() if k != "token"}
+        unlock_ver = int(info.get("unlock_secret_version") or 0)
+        unlock_synced_ver = int(info.get("unlock_secret_synced_version") or 0)
+        sanitized = {k: v for k, v in info.items() if k not in ("token", "unlock_secret")}
         sanitized["last_seen_ts"] = seen_ts
         sanitized["online"] = is_online
         sanitized["is_live_iso"] = is_live_iso
+        sanitized["unlock_secret_version"] = unlock_ver
+        sanitized["unlock_key_synced"] = bool(info.get("unlock_secret") and unlock_ver > 0 and unlock_synced_ver == unlock_ver)
         public_clients[hwid] = sanitized
 
     total = len(public_clients)
@@ -1108,7 +1251,10 @@ def api_team_toggle(target_user):
         if rec.get("protected") or target_user == ADMIN_USER:
             return jsonify({"error": "Primary administrator account cannot be disabled."}), 400
         new_active = not bool(rec.get("active", True))
-        store.update_user_fields(target_user, active=new_active)
+        fields_to_update = {"active": new_active}
+        if not new_active:
+            fields_to_update["session_version"] = int(rec.get("session_version") or 1) + 1
+        store.update_user_fields(target_user, **fields_to_update)
         append_audit(
             "operator_enabled" if new_active else "operator_disabled",
             "TEAM",
@@ -1141,7 +1287,11 @@ def api_team_reset_password(target_user):
             return jsonify({"error": "Operator not found."}), 404
         if rec.get("protected") or target_user == ADMIN_USER:
             return jsonify({"error": "Primary administrator password is managed via environment config."}), 400
-        store.update_user_fields(target_user, password_hash=generate_password_hash(new_password))
+        store.update_user_fields(
+            target_user,
+            password_hash=generate_password_hash(new_password),
+            session_version=int(rec.get("session_version") or 1) + 1,
+        )
         append_audit(
             "operator_password_reset",
             "TEAM",
@@ -1176,6 +1326,7 @@ def api_team_reset_2fa(target_user):
             totp_secret="",
             totp_enabled=False,
             recovery_codes="[]",
+            session_version=int(rec.get("session_version") or 1) + 1,
         )
         append_audit(
             "operator_2fa_reset",
@@ -1601,6 +1752,94 @@ def clear_yara_alerts():
     return jsonify({"status": "ok"})
 
 
+@app.route("/api/device/<hwid>/unlock_key", methods=["POST"])
+@login_required
+@csrf_protected
+def api_device_unlock_key(hwid):
+    if not is_valid_hwid(hwid):
+        return jsonify({"error": "Invalid HWID"}), 400
+    data = request.get_json(silent=True) or {}
+    reason, err = require_reason(data)
+    if err:
+        return err
+
+    with store.write_tx():
+        client = store.get_client(hwid)
+        if not client:
+            return jsonify({"error": "Client not found"}), 404
+        unlock_secret = client.get("unlock_secret", "")
+        unlock_ver = int(client.get("unlock_secret_version") or 0)
+        synced_ver = int(client.get("unlock_secret_synced_version") or 0)
+        if not unlock_secret or unlock_ver <= 0:
+            unlock_secret = secrets.token_hex(32)
+            unlock_ver = max(1, unlock_ver + 1)
+            synced_ver = 0
+            store.update_client_fields(
+                hwid,
+                unlock_secret=unlock_secret,
+                unlock_secret_version=unlock_ver,
+                unlock_secret_synced_version=0,
+            )
+        unlock_key, valid_utc_hour = compute_device_unlock_key(hwid, unlock_secret)
+        is_synced = bool(unlock_ver > 0 and synced_ver == unlock_ver)
+        append_audit(
+            "unlock_key_revealed",
+            hwid,
+            client.get("hostname", hwid),
+            get_client_ip(),
+            f"Revealed 1-hour offline unlock key (v{unlock_ver}, {'synced' if is_synced else 'pending device sync'})",
+            "warn",
+            category="security",
+            reason=reason,
+        )
+
+    return jsonify(
+        {
+            "unlock_key": unlock_key,
+            "valid_utc_hour": valid_utc_hour,
+            "synced": is_synced,
+            "version": unlock_ver,
+        }
+    ), 200
+
+
+@app.route("/api/device/<hwid>/rotate_unlock_key", methods=["POST"])
+@login_required
+@admin_required
+@csrf_protected
+def api_device_rotate_unlock_key(hwid):
+    if not is_valid_hwid(hwid):
+        return jsonify({"error": "Invalid HWID"}), 400
+    data = request.get_json(silent=True) or {}
+    reason, err = require_reason(data)
+    if err:
+        return err
+
+    with store.write_tx():
+        client = store.get_client(hwid)
+        if not client:
+            return jsonify({"error": "Client not found"}), 404
+        new_ver = int(client.get("unlock_secret_version") or 0) + 1
+        store.update_client_fields(
+            hwid,
+            unlock_secret=secrets.token_hex(32),
+            unlock_secret_version=new_ver,
+            unlock_secret_synced_version=0,
+        )
+        append_audit(
+            "unlock_key_rotated",
+            hwid,
+            client.get("hostname", hwid),
+            get_client_ip(),
+            f"Rotated device unlock secret to v{new_ver} (queued for next device sync)",
+            "warn",
+            category="security",
+            reason=reason,
+        )
+
+    return jsonify({"status": "ok", "version": new_ver}), 200
+
+
 # --- DEVICE CLIENT ENDPOINTS ---
 @app.route("/api/register", methods=["POST"])
 def register():
@@ -1609,11 +1848,21 @@ def register():
     csr_pem = data.get("csr")
     client_ip = get_client_ip()
 
+    allowed, _, _ = fleet_cache.check_and_incr_rate_limit(
+        f"register_ip:{client_ip}",
+        REGISTER_RATE_LIMIT_MAX,
+        REGISTER_RATE_LIMIT_WINDOW,
+    )
+    if not allowed:
+        return jsonify({"error": "Too many enrollment requests. Try again later."}), 429
+
     if not is_valid_hwid(hwid):
         return jsonify({"error": "Invalid or missing HWID"}), 400
 
     with store.write_tx():
         existing = store.get_client(hwid)
+        if not existing and not ALLOW_NEW_ENROLLMENTS:
+            return jsonify({"error": "New device enrollment is currently locked by administrator."}), 403
         is_live_handoff = bool(existing and is_live_iso_hostname(existing.get("hostname", "")))
         if existing and existing.get("token") and not existing.get("allow_reenroll", False) and not is_live_handoff:
             provided_secret = request.headers.get("X-Sourceless-Secret", "")
@@ -1636,7 +1885,12 @@ def register():
     device_token = str(uuid.uuid4())
     signed_cert = ""
 
-    if csr_pem and "BEGIN CERTIFICATE REQUEST" in csr_pem:
+    if (
+        isinstance(csr_pem, str)
+        and len(csr_pem) <= 8192
+        and "-----BEGIN CERTIFICATE REQUEST-----" in csr_pem
+        and "-----END CERTIFICATE REQUEST-----" in csr_pem
+    ):
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 csr_file = os.path.join(tmpdir, "client.csr")
@@ -1673,8 +1927,10 @@ def register():
         except Exception:
             pass
 
+    unlock_secret = secrets.token_hex(32)
     with store.write_tx():
         prev = store.get_client(hwid) or {}
+        unlock_secret_version = int(prev.get("unlock_secret_version") or 0) + 1
         was_live_iso = bool(prev and is_live_iso_hostname(prev.get("hostname", "")))
         store.upsert_client(
             hwid,
@@ -1705,6 +1961,9 @@ def register():
                 "disk_percent": prev.get("disk_percent"),
                 "uptime": "" if was_live_iso else prev.get("uptime", ""),
                 "token": device_token,
+                "unlock_secret": unlock_secret,
+                "unlock_secret_version": unlock_secret_version,
+                "unlock_secret_synced_version": 0,
             },
         )
         device_label = "New Device" if was_live_iso else (prev.get("hostname") or "New Device")
@@ -1725,11 +1984,24 @@ def register():
             actor_role="device",
         )
 
-    return jsonify({"status": "registered", "token": device_token, "certificate": signed_cert})
+    return jsonify(
+        {
+            "status": "registered",
+            "token": device_token,
+            "certificate": signed_cert,
+            "unlock_secret": unlock_secret,
+            "unlock_secret_version": unlock_secret_version,
+        }
+    )
 
 
 @app.route("/api/client/submit_credentials", methods=["POST"])
 def submit_credentials():
+    client_ip = get_client_ip()
+    allowed, _, _ = fleet_cache.check_and_incr_rate_limit(f"submit_creds_ip:{client_ip}", 30, 60)
+    if not allowed:
+        return jsonify({"error": "Rate limit exceeded"}), 429
+
     data = request.get_json(silent=True) or {}
     hwid = data.get("hwid")
 
@@ -1800,6 +2072,11 @@ def submit_credentials():
 
 @app.route("/api/client/yara_alert", methods=["POST"])
 def client_yara_alert():
+    client_ip = get_client_ip()
+    allowed, _, _ = fleet_cache.check_and_incr_rate_limit(f"yara_alert_ip:{client_ip}", 30, 60)
+    if not allowed:
+        return jsonify({"error": "Rate limit exceeded"}), 429
+
     data = request.get_json(silent=True) or {}
     hwid = data.get("hwid")
 
@@ -1904,6 +2181,23 @@ def report_status():
         or client_ip != str(current_client.get("ip", ""))
     )
 
+    has_unlock_proto = "unlock_key_version" in data
+    try:
+        client_unlock_ver = int(data.get("unlock_key_version") or 0)
+    except (TypeError, ValueError):
+        client_unlock_ver = 0
+    unlock_used = bool(data.get("unlock_used", False))
+
+    db_unlock_secret = current_client.get("unlock_secret", "")
+    db_unlock_ver = int(current_client.get("unlock_secret_version") or 0)
+    db_unlock_synced = int(current_client.get("unlock_secret_synced_version") or 0)
+    needs_unlock_sync = (
+        (not db_unlock_secret)
+        or (db_unlock_ver <= 0)
+        or unlock_used
+        or (has_unlock_proto and (client_unlock_ver != db_unlock_ver or db_unlock_synced != db_unlock_ver))
+    )
+
     hb_payload = {
         "last_seen": now_str,
         "last_seen_ts": now_ts,
@@ -1916,6 +2210,7 @@ def report_status():
         has_pending_action
         or needs_support_autoclose
         or state_changed
+        or needs_unlock_sync
         or fleet_cache.should_flush_to_db(hwid)
     )
 
@@ -1924,6 +2219,8 @@ def report_status():
         return jsonify({"message": "Status received", "command": "none"}), 200
 
     command = "none"
+    send_unlock_secret = None
+    send_unlock_ver = 0
     with store.write_tx():
         current_client = store.get_client(hwid) or {}
         if hb and hb.get("last_seen_ts", 0.0) >= compute_last_seen_ts(current_client):
@@ -1932,6 +2229,37 @@ def report_status():
                 current_client["last_seen"] = hb["last_seen"]
             if hb.get("uptime"):
                 current_client["uptime"] = hb["uptime"]
+
+        db_unlock_secret = current_client.get("unlock_secret", "")
+        db_unlock_ver = int(current_client.get("unlock_secret_version") or 0)
+        db_unlock_synced = int(current_client.get("unlock_secret_synced_version") or 0)
+        if not db_unlock_secret or db_unlock_ver <= 0:
+            db_unlock_secret = secrets.token_hex(32)
+            db_unlock_ver = max(1, db_unlock_ver + 1)
+            db_unlock_synced = 0
+
+        if unlock_used:
+            db_unlock_secret = secrets.token_hex(32)
+            db_unlock_ver += 1
+            db_unlock_synced = 0
+            append_audit(
+                "unlock_key_auto_rotated",
+                hwid,
+                hostname_str,
+                client_ip,
+                f"Device reported offline unlock usage; rotated unlock secret to v{db_unlock_ver}",
+                "warn",
+                category="security",
+                actor="DEVICE",
+                actor_name=hostname_str,
+                actor_role="device",
+            )
+        elif has_unlock_proto and client_unlock_ver == db_unlock_ver and db_unlock_ver > 0:
+            db_unlock_synced = db_unlock_ver
+
+        if has_unlock_proto and (client_unlock_ver != db_unlock_ver or unlock_used):
+            send_unlock_secret = db_unlock_secret
+            send_unlock_ver = db_unlock_ver
 
         prev_status = current_client.get("status")
         prev_seen_ts = compute_last_seen_ts(current_client)
@@ -2026,15 +2354,22 @@ def report_status():
                 "disk_percent": disk_pct,
                 "uptime": uptime,
                 "token": expected_token,
+                "unlock_secret": db_unlock_secret,
+                "unlock_secret_version": db_unlock_ver,
+                "unlock_secret_synced_version": db_unlock_synced,
             },
         )
 
     fleet_cache.record_heartbeat(hwid, hb_payload)
     fleet_cache.mark_db_flushed(hwid)
-    if state_changed or has_pending_action or needs_support_autoclose:
+    if state_changed or has_pending_action or needs_support_autoclose or needs_unlock_sync:
         fleet_cache.invalidate_fleet_snapshot()
 
-    return jsonify({"message": "Status received", "command": command}), 200
+    resp_payload = {"message": "Status received", "command": command}
+    if send_unlock_secret:
+        resp_payload["unlock_secret"] = send_unlock_secret
+        resp_payload["unlock_secret_version"] = send_unlock_ver
+    return jsonify(resp_payload), 200
 
 
 if __name__ == "__main__":

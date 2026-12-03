@@ -50,7 +50,12 @@
         </div>
         <button type="submit" class="btn-submit">Unlock Fleet Console</button>
       </form>
-      <div class="gate-foot"><a href="/logout" style="color: var(--muted); text-decoration: none;">Cancel &amp; Return to Login</a></div>
+      <div class="gate-foot">
+        <form method="POST" action="/logout" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" style="background:none;border:none;color:var(--muted);cursor:pointer;font:inherit;">Cancel &amp; Return to Login</button>
+        </form>
+      </div>
     </div>
   </div>
   <script src="{{ url_for('static', filename='mesh.js', v=asset_version) }}" defer></script>
