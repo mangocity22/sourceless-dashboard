@@ -23,6 +23,7 @@ if BASE_DIR not in sys.path:
 
 from db import DashboardStore
 from redis_cache import FleetRedisCache
+from remote_playbooks import PLAYBOOKS, validate_playbook_request
 from totp_auth import (
     build_otpauth_uri,
     generate_recovery_codes,
@@ -91,7 +92,7 @@ if ADMIN_PASS_RAW == "Sourceless2026!":
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Strict"
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
-app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 TOTP_PENDING_TTL_SECONDS = 600
 
 # Directory & File Paths
@@ -1840,6 +1841,223 @@ def api_device_rotate_unlock_key(hwid):
     return jsonify({"status": "ok", "version": new_ver}), 200
 
 
+# --- REMOTE COMMAND CONSOLE ENDPOINTS ---
+JOB_ID_REGEX = re.compile(r"^[a-fA-F0-9_-]{6,64}$")
+
+
+@app.route("/api/remote/playbooks")
+@login_required
+def api_remote_playbooks():
+    u = g.current_user
+    return jsonify(
+        {
+            "playbooks": PLAYBOOKS,
+            "can_shell": (u.get("role") == "admin"),
+        }
+    ), 200
+
+
+@app.route("/api/device/<hwid>/jobs", methods=["GET", "POST"])
+@login_required
+def api_device_jobs(hwid):
+    if not is_valid_hwid(hwid):
+        return jsonify({"error": "Invalid HWID"}), 400
+
+    if request.method == "GET":
+        client = store.get_client(hwid)
+        if not client:
+            return jsonify({"error": "Client not found"}), 404
+        jobs = store.list_remote_jobs(hwid, limit=30)
+        return jsonify({"jobs": jobs}), 200
+
+    expected = session.get("csrf_token", "")
+    provided = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
+    if not expected or not provided or not secrets.compare_digest(expected, provided):
+        return jsonify({"error": "Invalid or missing CSRF token"}), 403
+
+    data = request.get_json(silent=True) or {}
+    reason, err = require_reason(data, min_len=4)
+    if err:
+        return err
+
+    u = g.current_user
+    actor = u["username"]
+    actor_name = u.get("full_name") or actor
+    actor_role = u.get("role", "support")
+
+    mode = str(data.get("mode") or "playbook").strip().lower()
+    if mode not in ("playbook", "shell"):
+        return jsonify({"error": "Invalid execution mode"}), 400
+
+    playbook_id = ""
+    params = {}
+    command_text = ""
+    run_as = "root"
+    label = ""
+    severity = "info"
+    try:
+        max_seconds = int(data.get("max_seconds") or 1800)
+    except (TypeError, ValueError):
+        max_seconds = 1800
+    max_seconds = max(60, min(3600, max_seconds))
+
+    if mode == "playbook":
+        spec, cleaned_params, pb_err = validate_playbook_request(
+            data.get("playbook_id"), data.get("params")
+        )
+        if pb_err:
+            return jsonify({"error": pb_err}), 400
+        playbook_id = spec["id"]
+        params = cleaned_params
+        run_as = spec.get("run_as", "root")
+        label = spec["label"]
+        severity = spec.get("severity", "info")
+        if params:
+            param_summary = ", ".join(f"{k}={v}" for k, v in params.items())
+            label = f"{label} ({param_summary})"
+    else:
+        if actor_role != "admin":
+            return jsonify({"error": "Administrator privileges required for custom shell commands."}), 403
+        command_text = str(data.get("command_text") or "").strip()
+        if not command_text:
+            return jsonify({"error": "Command text cannot be empty."}), 400
+        if len(command_text) > 4000:
+            return jsonify({"error": "Command text exceeds 4000 characters."}), 400
+        run_as = str(data.get("run_as") or "root").strip().lower()
+        if run_as not in ("root", "user"):
+            run_as = "root"
+        short_cmd = command_text.splitlines()[0][:64]
+        label = f"Shell ({run_as}): {short_cmd}"
+        severity = "warn"
+
+    with store.write_tx():
+        client = store.get_client(hwid)
+        if not client:
+            return jsonify({"error": "Client not found"}), 404
+        if client.get("revoked"):
+            return jsonify({"error": "Cannot execute commands on a revoked device."}), 403
+
+        now_ts = time.time()
+        job = store.create_remote_job(
+            {
+                "id": uuid.uuid4().hex[:16],
+                "hwid": hwid,
+                "actor": actor,
+                "actor_name": actor_name,
+                "actor_role": actor_role,
+                "mode": mode,
+                "playbook_id": playbook_id,
+                "label": label,
+                "command_text": command_text,
+                "params": params,
+                "run_as": run_as,
+                "max_seconds": max_seconds,
+                "status": "queued",
+                "reason": reason,
+                "created_at": get_local_time(),
+                "created_ts": now_ts,
+                "updated_ts": now_ts,
+            }
+        )
+        detail = (
+            f"Queued remote shell ({run_as}): {command_text[:200]}"
+            if mode == "shell"
+            else f"Queued remote playbook '{playbook_id}': {label}"
+        )
+        append_audit(
+            "remote_job_queued",
+            hwid,
+            client.get("hostname", hwid),
+            get_client_ip(),
+            detail,
+            severity,
+            category="remote",
+            reason=reason,
+        )
+
+    return jsonify({"job": job}), 201
+
+
+@app.route("/api/device/<hwid>/jobs/<job_id>/cancel", methods=["POST"])
+@login_required
+@csrf_protected
+def api_device_job_cancel(hwid, job_id):
+    if not is_valid_hwid(hwid) or not JOB_ID_REGEX.match(str(job_id or "")):
+        return jsonify({"error": "Invalid HWID or Job ID"}), 400
+
+    with store.write_tx():
+        client = store.get_client(hwid)
+        if not client:
+            return jsonify({"error": "Client not found"}), 404
+        job = store.request_cancel_remote_job(job_id, hwid)
+        if not job:
+            return jsonify({"error": "Job not found"}), 404
+        append_audit(
+            "remote_job_cancelled",
+            hwid,
+            client.get("hostname", hwid),
+            get_client_ip(),
+            f"Requested cancellation for remote job '{job.get('label') or job_id}' ({job_id})",
+            "warn",
+            category="remote",
+        )
+    return jsonify({"job": job}), 200
+
+
+@app.route("/api/client/job_update", methods=["POST"])
+def client_job_update():
+    client_ip = get_client_ip()
+    allowed, _, _ = fleet_cache.check_and_incr_rate_limit(f"job_update_ip:{client_ip}", 120, 60)
+    if not allowed:
+        return jsonify({"error": "Rate limit exceeded"}), 429
+
+    data = request.get_json(silent=True) or {}
+    hwid = data.get("hwid")
+    job_id = str(data.get("job_id") or "").strip()
+    if not is_valid_hwid(hwid) or not JOB_ID_REGEX.match(job_id):
+        return jsonify({"error": "Invalid HWID or job_id"}), 400
+
+    client = store.get_client(hwid)
+    expected_token = client.get("token") if client else None
+    if not expected_token or not secrets.compare_digest(
+        request.headers.get("X-Sourceless-Token", ""), expected_token
+    ):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    status = str(data.get("status") or "running").strip().lower()
+    output = data.get("output")
+    truncated = bool(data.get("truncated", False))
+    exit_code = data.get("exit_code")
+
+    job, became_terminal = store.update_remote_job_progress(
+        job_id,
+        hwid,
+        status=status,
+        output=output,
+        truncated=truncated,
+        exit_code=exit_code,
+    )
+    if not job:
+        return jsonify({"error": "Job not found"}), 404
+
+    if became_terminal:
+        sev = "ok" if job["status"] == "done" else "warn"
+        append_audit(
+            "remote_job_finished",
+            hwid,
+            client.get("hostname", hwid),
+            client_ip,
+            f"Remote job '{job.get('label') or job_id}' finished with status '{job['status']}' (exit={job.get('exit_code')})",
+            sev,
+            category="remote",
+            actor="DEVICE",
+            actor_name=client.get("hostname", hwid),
+            actor_role="device",
+        )
+
+    return jsonify({"status": "ok", "cancel_requested": bool(job.get("cancel_requested"))}), 200
+
+
 # --- DEVICE CLIENT ENDPOINTS ---
 @app.route("/api/register", methods=["POST"])
 def register():
@@ -2198,6 +2416,15 @@ def report_status():
         or (has_unlock_proto and (client_unlock_ver != db_unlock_ver or db_unlock_synced != db_unlock_ver))
     )
 
+    has_pending_remote = store.has_pending_remote_action(hwid)
+    active_remote_job = store.get_active_remote_job(hwid)
+    stale_running_job = False
+    if active_remote_job:
+        stale_limit = max(int(active_remote_job.get("max_seconds") or 1800) + 180, 2100)
+        last_job_ts = float(active_remote_job.get("updated_ts") or active_remote_job.get("started_ts") or 0.0)
+        if last_job_ts > 0.0 and (now_ts - last_job_ts) > stale_limit:
+            stale_running_job = True
+
     hb_payload = {
         "last_seen": now_str,
         "last_seen_ts": now_ts,
@@ -2211,16 +2438,24 @@ def report_status():
         or needs_support_autoclose
         or state_changed
         or needs_unlock_sync
+        or has_pending_remote
+        or stale_running_job
         or fleet_cache.should_flush_to_db(hwid)
     )
 
     if not needs_db_write:
         fleet_cache.record_heartbeat(hwid, hb_payload)
-        return jsonify({"message": "Status received", "command": "none"}), 200
+        fast_poll = bool(active_remote_job) or store.has_recent_or_active_remote_job(hwid)
+        resp_fast = {"message": "Status received", "command": "none"}
+        if fast_poll:
+            resp_fast["fast_poll"] = True
+        return jsonify(resp_fast), 200
 
     command = "none"
     send_unlock_secret = None
     send_unlock_ver = 0
+    dispatch_remote_job = None
+    cancel_remote_job_id = None
     with store.write_tx():
         current_client = store.get_client(hwid) or {}
         if hb and hb.get("last_seen_ts", 0.0) >= compute_last_seen_ts(current_client):
@@ -2360,6 +2595,38 @@ def report_status():
             },
         )
 
+        # Remote command job dispatch / cancellation / stale recovery
+        running_job = store.get_active_remote_job(hwid)
+        if running_job:
+            stale_limit = max(int(running_job.get("max_seconds") or 1800) + 180, 2100)
+            last_jts = float(running_job.get("updated_ts") or running_job.get("started_ts") or 0.0)
+            if last_jts > 0.0 and (now_ts - last_jts) > stale_limit:
+                store.update_remote_job_progress(
+                    running_job["id"],
+                    hwid,
+                    status="timeout",
+                    output=(running_job.get("output") or "") + "\n[Marked timed out: device stopped reporting progress]",
+                    exit_code=-1,
+                    now_ts=now_ts,
+                )
+                running_job = None
+            elif running_job.get("cancel_requested"):
+                cancel_remote_job_id = running_job["id"]
+
+        if not running_job and not current_client.get("revoked", False):
+            claimed = store.claim_next_remote_job(hwid, now_ts)
+            if claimed:
+                dispatch_remote_job = {
+                    "id": claimed["id"],
+                    "mode": claimed["mode"],
+                    "playbook_id": claimed["playbook_id"],
+                    "label": claimed["label"],
+                    "command_text": claimed["command_text"],
+                    "params": claimed["params"],
+                    "run_as": claimed["run_as"],
+                    "max_seconds": claimed["max_seconds"],
+                }
+
     fleet_cache.record_heartbeat(hwid, hb_payload)
     fleet_cache.mark_db_flushed(hwid)
     if state_changed or has_pending_action or needs_support_autoclose or needs_unlock_sync:
@@ -2369,6 +2636,12 @@ def report_status():
     if send_unlock_secret:
         resp_payload["unlock_secret"] = send_unlock_secret
         resp_payload["unlock_secret_version"] = send_unlock_ver
+    if dispatch_remote_job:
+        resp_payload["remote_job"] = dispatch_remote_job
+    if cancel_remote_job_id:
+        resp_payload["cancel_job_id"] = cancel_remote_job_id
+    if dispatch_remote_job or cancel_remote_job_id or store.has_recent_or_active_remote_job(hwid):
+        resp_payload["fast_poll"] = True
     return jsonify(resp_payload), 200
 
 

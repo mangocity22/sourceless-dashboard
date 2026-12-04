@@ -429,6 +429,35 @@ class DashboardStore:
                     blocked_until DOUBLE PRECISION NOT NULL DEFAULT 0.0
                 );
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS remote_jobs (
+                    id TEXT PRIMARY KEY,
+                    hwid TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    actor_name TEXT NOT NULL,
+                    actor_role TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'playbook',
+                    playbook_id TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    command_text TEXT NOT NULL DEFAULT '',
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    run_as TEXT NOT NULL DEFAULT 'root',
+                    max_seconds INTEGER NOT NULL DEFAULT 1800,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    cancel_requested SMALLINT NOT NULL DEFAULT 0,
+                    exit_code INTEGER,
+                    output TEXT NOT NULL DEFAULT '',
+                    truncated SMALLINT NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    created_ts DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                    started_ts DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                    finished_ts DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                    updated_ts DOUBLE PRECISION NOT NULL DEFAULT 0.0
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_rjobs_hwid_ts ON remote_jobs(hwid, created_ts DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_rjobs_status ON remote_jobs(status);",
             )
             with self.write_tx() as conn:
                 for stmt in ddl_statements:
@@ -545,6 +574,35 @@ class DashboardStore:
                     attempts INTEGER NOT NULL DEFAULT 0,
                     blocked_until REAL NOT NULL DEFAULT 0.0
                 );
+
+                CREATE TABLE IF NOT EXISTS remote_jobs (
+                    id TEXT PRIMARY KEY,
+                    hwid TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    actor_name TEXT NOT NULL,
+                    actor_role TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'playbook',
+                    playbook_id TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    command_text TEXT NOT NULL DEFAULT '',
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    run_as TEXT NOT NULL DEFAULT 'root',
+                    max_seconds INTEGER NOT NULL DEFAULT 1800,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    exit_code INTEGER,
+                    output TEXT NOT NULL DEFAULT '',
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    created_ts REAL NOT NULL DEFAULT 0.0,
+                    started_ts REAL NOT NULL DEFAULT 0.0,
+                    finished_ts REAL NOT NULL DEFAULT 0.0,
+                    updated_ts REAL NOT NULL DEFAULT 0.0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_rjobs_hwid_ts ON remote_jobs(hwid, created_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_rjobs_status ON remote_jobs(status);
                 """
             )
             cols = {
@@ -1285,3 +1343,267 @@ class DashboardStore:
     def reset_failed_attempts(self, ip):
         with self.write_tx() as conn:
             self._exec(conn, "DELETE FROM login_attempts WHERE ip = ?;", (ip,))
+
+    # --- REMOTE COMMAND JOBS ---
+    @staticmethod
+    def _row_to_remote_job(row):
+        try:
+            params_obj = json.loads(row["params_json"] or "{}")
+            if not isinstance(params_obj, dict):
+                params_obj = {}
+        except Exception:
+            params_obj = {}
+        return {
+            "id": row["id"],
+            "hwid": row["hwid"],
+            "actor": row["actor"],
+            "actor_name": row["actor_name"],
+            "actor_role": row["actor_role"],
+            "mode": row["mode"],
+            "playbook_id": row["playbook_id"],
+            "label": row["label"],
+            "command_text": row["command_text"],
+            "params": params_obj,
+            "run_as": row["run_as"],
+            "max_seconds": int(row["max_seconds"] or 1800),
+            "status": row["status"],
+            "cancel_requested": bool(row["cancel_requested"]),
+            "exit_code": row["exit_code"],
+            "output": row["output"],
+            "truncated": bool(row["truncated"]),
+            "reason": row["reason"],
+            "created_at": row["created_at"],
+            "created_ts": float(row["created_ts"] or 0.0),
+            "started_ts": float(row["started_ts"] or 0.0),
+            "finished_ts": float(row["finished_ts"] or 0.0),
+            "updated_ts": float(row["updated_ts"] or 0.0),
+        }
+
+    def create_remote_job(self, job_dict, max_entries=500):
+        now_ts = float(job_dict.get("created_ts") or time.time())
+        job_id = str(job_dict.get("id") or uuid.uuid4().hex[:16])
+        params_json = json.dumps(job_dict.get("params") or {})
+        with self.write_tx() as conn:
+            self._exec(
+                conn,
+                """
+                INSERT INTO remote_jobs (
+                    id, hwid, actor, actor_name, actor_role, mode, playbook_id,
+                    label, command_text, params_json, run_as, max_seconds,
+                    status, cancel_requested, exit_code, output, truncated, reason,
+                    created_at, created_ts, started_ts, finished_ts, updated_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    job_id,
+                    str(job_dict.get("hwid") or ""),
+                    str(job_dict.get("actor") or ""),
+                    str(job_dict.get("actor_name") or ""),
+                    str(job_dict.get("actor_role") or "support"),
+                    str(job_dict.get("mode") or "playbook"),
+                    str(job_dict.get("playbook_id") or ""),
+                    str(job_dict.get("label") or ""),
+                    str(job_dict.get("command_text") or ""),
+                    params_json,
+                    str(job_dict.get("run_as") or "root"),
+                    int(job_dict.get("max_seconds") or 1800),
+                    str(job_dict.get("status") or "queued"),
+                    _to_int_flag(job_dict.get("cancel_requested"), 0),
+                    _to_nullable_int(job_dict.get("exit_code")),
+                    str(job_dict.get("output") or ""),
+                    _to_int_flag(job_dict.get("truncated"), 0),
+                    str(job_dict.get("reason") or ""),
+                    str(job_dict.get("created_at") or ""),
+                    now_ts,
+                    float(job_dict.get("started_ts") or 0.0),
+                    float(job_dict.get("finished_ts") or 0.0),
+                    float(job_dict.get("updated_ts") or now_ts),
+                ),
+            )
+            if max_entries:
+                self._exec(
+                    conn,
+                    """
+                    DELETE FROM remote_jobs
+                    WHERE id IN (
+                        SELECT id FROM remote_jobs ORDER BY created_ts DESC LIMIT -1 OFFSET ?
+                    );
+                    """
+                    if not self.is_postgres
+                    else """
+                    DELETE FROM remote_jobs
+                    WHERE id IN (
+                        SELECT id FROM remote_jobs ORDER BY created_ts DESC OFFSET ?
+                    );
+                    """,
+                    (int(max_entries),),
+                )
+            row = self._exec(conn, "SELECT * FROM remote_jobs WHERE id = ?;", (job_id,)).fetchone()
+            return self._row_to_remote_job(row) if row else None
+
+    def get_remote_job(self, job_id):
+        if not job_id:
+            return None
+        row = self._query_one("SELECT * FROM remote_jobs WHERE id = ?;", (job_id,))
+        return self._row_to_remote_job(row) if row else None
+
+    def list_remote_jobs(self, hwid, limit=30):
+        rows = self._query_all(
+            "SELECT * FROM remote_jobs WHERE hwid = ? ORDER BY created_ts DESC LIMIT ?;",
+            (hwid, max(1, min(100, int(limit)))),
+        )
+        return [self._row_to_remote_job(row) for row in rows]
+
+    def get_active_remote_job(self, hwid):
+        row = self._query_one(
+            "SELECT * FROM remote_jobs WHERE hwid = ? AND status = 'running' ORDER BY created_ts ASC LIMIT 1;",
+            (hwid,),
+        )
+        return self._row_to_remote_job(row) if row else None
+
+    def has_pending_remote_action(self, hwid):
+        row = self._query_one(
+            """
+            SELECT 1 AS has_work FROM remote_jobs
+            WHERE hwid = ? AND (status = 'queued' OR (status = 'running' AND cancel_requested = 1))
+            LIMIT 1;
+            """,
+            (hwid,),
+        )
+        return bool(row)
+
+    def has_recent_or_active_remote_job(self, hwid, recent_window_sec=180.0):
+        cutoff = time.time() - float(recent_window_sec)
+        row = self._query_one(
+            """
+            SELECT 1 AS active FROM remote_jobs
+            WHERE hwid = ?
+              AND (status IN ('queued', 'running') OR finished_ts >= ?)
+            LIMIT 1;
+            """,
+            (hwid, cutoff),
+        )
+        return bool(row)
+
+    def claim_next_remote_job(self, hwid, now_ts=None):
+        now = float(now_ts if now_ts is not None else time.time())
+        with self.write_tx() as conn:
+            running = self._exec(
+                conn,
+                "SELECT id FROM remote_jobs WHERE hwid = ? AND status = 'running' LIMIT 1;",
+                (hwid,),
+            ).fetchone()
+            if running:
+                return None
+            queued = self._exec(
+                conn,
+                "SELECT * FROM remote_jobs WHERE hwid = ? AND status = 'queued' ORDER BY created_ts ASC LIMIT 1;",
+                (hwid,),
+            ).fetchone()
+            if not queued:
+                return None
+            self._exec(
+                conn,
+                """
+                UPDATE remote_jobs
+                SET status = 'running', started_ts = ?, updated_ts = ?
+                WHERE id = ? AND status = 'queued';
+                """,
+                (now, now, queued["id"]),
+            )
+            row = self._exec(conn, "SELECT * FROM remote_jobs WHERE id = ?;", (queued["id"],)).fetchone()
+            return self._row_to_remote_job(row) if row else None
+
+    def request_cancel_remote_job(self, job_id, hwid, now_ts=None):
+        now = float(now_ts if now_ts is not None else time.time())
+        with self.write_tx() as conn:
+            row = self._exec(
+                conn,
+                "SELECT * FROM remote_jobs WHERE id = ? AND hwid = ?;",
+                (job_id, hwid),
+            ).fetchone()
+            if not row:
+                return None
+            st = row["status"]
+            if st == "queued":
+                self._exec(
+                    conn,
+                    """
+                    UPDATE remote_jobs
+                    SET status = 'cancelled', cancel_requested = 1, exit_code = -15,
+                        output = COALESCE(NULLIF(output, ''), 'Job cancelled before execution.'),
+                        finished_ts = ?, updated_ts = ?
+                    WHERE id = ? AND hwid = ?;
+                    """,
+                    (now, now, job_id, hwid),
+                )
+            elif st == "running":
+                self._exec(
+                    conn,
+                    "UPDATE remote_jobs SET cancel_requested = 1, updated_ts = ? WHERE id = ? AND hwid = ?;",
+                    (now, job_id, hwid),
+                )
+            updated = self._exec(conn, "SELECT * FROM remote_jobs WHERE id = ?;", (job_id,)).fetchone()
+            return self._row_to_remote_job(updated) if updated else None
+
+    def update_remote_job_progress(
+        self,
+        job_id,
+        hwid,
+        status,
+        output=None,
+        truncated=False,
+        exit_code=None,
+        now_ts=None,
+    ):
+        now = float(now_ts if now_ts is not None else time.time())
+        clean_status = str(status or "running").lower()
+        if clean_status not in ("queued", "running", "done", "failed", "cancelled", "timeout"):
+            clean_status = "failed"
+        is_terminal = clean_status in ("done", "failed", "cancelled", "timeout")
+
+        with self.write_tx() as conn:
+            row = self._exec(
+                conn,
+                "SELECT * FROM remote_jobs WHERE id = ? AND hwid = ?;",
+                (job_id, hwid),
+            ).fetchone()
+            if not row:
+                return None, False
+            cur_status = row["status"]
+            if cur_status in ("done", "failed", "cancelled", "timeout"):
+                return self._row_to_remote_job(row), False
+
+            out_text = row["output"] if output is None else str(output)
+            out_bytes = out_text.encode("utf-8", errors="replace")
+            was_trunc = bool(truncated) or bool(row["truncated"])
+            max_bytes = 512 * 1024
+            if len(out_bytes) > max_bytes:
+                head = out_bytes[: 64 * 1024].decode("utf-8", errors="ignore")
+                tail = out_bytes[-(440 * 1024) :].decode("utf-8", errors="ignore")
+                out_text = f"{head}\n\n... [OUTPUT TRUNCATED TO 512 KB CAP] ...\n\n{tail}"
+                was_trunc = True
+
+            fin_ts = now if is_terminal else float(row["finished_ts"] or 0.0)
+            ec_val = _to_nullable_int(exit_code) if exit_code is not None else row["exit_code"]
+            self._exec(
+                conn,
+                """
+                UPDATE remote_jobs
+                SET status = ?, exit_code = ?, output = ?, truncated = ?,
+                    finished_ts = ?, updated_ts = ?
+                WHERE id = ? AND hwid = ?;
+                """,
+                (
+                    clean_status,
+                    ec_val,
+                    out_text,
+                    _to_int_flag(was_trunc),
+                    fin_ts,
+                    now,
+                    job_id,
+                    hwid,
+                ),
+            )
+            updated = self._exec(conn, "SELECT * FROM remote_jobs WHERE id = ?;", (job_id,)).fetchone()
+            return (self._row_to_remote_job(updated) if updated else None), is_terminal

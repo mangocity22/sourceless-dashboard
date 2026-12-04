@@ -156,6 +156,7 @@
         <select id="auditCategoryFilter" class="audit-select">
           <option value="">All Categories</option>
           <option value="support">Support Sessions</option>
+          <option value="remote">Remote Commands</option>
           <option value="security">Integrity &amp; Security</option>
           <option value="access">Access &amp; Lifecycle</option>
           <option value="updates">OS Updates &amp; Reboots</option>
@@ -292,6 +293,7 @@
       <div>
         <div class="section-lbl">Remote OS &amp; Update Controls</div>
         <div class="cmd-grid">
+          <button class="btn btn-support" type="button" id="openRemoteConsoleFromDrawerBtn" style="grid-column: 1 / -1; justify-content: center;">Open Remote Command Console</button>
           <button class="btn btn-primary" type="button" id="cmdCheckUpdateBtn">Check for Updates</button>
           <button class="btn btn-warn" type="button" id="cmdRebootBtn">Reboot Device</button>
           <button class="btn btn-ghost" type="button" id="cmdStableBtn">Switch to Stable</button>
@@ -349,6 +351,95 @@
       {% endif %}
     </div>
   </aside>
+
+  <!-- Remote Command Console Modal -->
+  <div class="rc-modal" id="remoteConsoleModal" role="dialog" aria-modal="true" aria-labelledby="rcTitle">
+    <div class="rc-head">
+      <div>
+        <h3 id="rcTitle">Remote Command Console</h3>
+        <div class="host-sub" id="rcSubtitle" style="font-family:'JetBrains Mono',monospace;">—</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="badge badge-muted" id="rcDeviceStateBadge">Offline</span>
+        <button class="btn-chip" type="button" id="closeRemoteConsoleBtn">Close</button>
+      </div>
+    </div>
+
+    <div class="rc-reason-row">
+      <label for="rcReasonInput">Session Ticket / Justification (Audit Log)</label>
+      <input id="rcReasonInput" type="text" maxlength="200" placeholder="e.g. Ticket #1042 — Printer spooler stuck / Install LibreOffice (min 4 chars)">
+    </div>
+
+    <div class="rc-body">
+      <div class="rc-left">
+        <div class="rc-cats" id="rcCatPills">
+          <button class="filter-pill active" data-rc-cat="all" type="button">All</button>
+          <button class="filter-pill" data-rc-cat="printing" type="button">Printing</button>
+          <button class="filter-pill" data-rc-cat="apps" type="button">Apps</button>
+          <button class="filter-pill" data-rc-cat="network" type="button">Network</button>
+          <button class="filter-pill" data-rc-cat="desktop" type="button">Desktop</button>
+          <button class="filter-pill" data-rc-cat="system" type="button">System</button>
+        </div>
+
+        <div class="rc-playbooks" id="rcPlaybooksGrid"></div>
+
+        <div class="rc-param-bar" id="rcParamBar" hidden>
+          <div class="section-lbl" id="rcParamTitle" style="margin-bottom:8px;">Configure Playbook</div>
+          <div id="rcParamFields" style="display:flex;flex-direction:column;gap:8px;"></div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
+            <button class="btn btn-ghost" type="button" id="rcParamCancelBtn">Cancel</button>
+            <button class="btn btn-primary" type="button" id="rcParamRunBtn">Run Playbook</button>
+          </div>
+        </div>
+
+        {% if current_user.role == 'admin' %}
+        <div class="rc-shell-box">
+          <div class="rc-shell-head">
+            <span class="section-lbl" style="margin:0;">Admin Custom Shell</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <select id="rcShellRunAs" class="audit-select" aria-label="Run as context">
+                <option value="root">Run as: root</option>
+                <option value="user">Run as: Desktop User</option>
+              </select>
+              <select id="rcShellTimeout" class="audit-select" aria-label="Max duration">
+                <option value="1800">Max: 30 min</option>
+                <option value="3600">Max: 60 min</option>
+                <option value="600">Max: 10 min</option>
+              </select>
+            </div>
+          </div>
+          <textarea id="rcShellInput" rows="2" maxlength="4000" placeholder="Enter bash command (Ctrl+Enter to execute)..."></textarea>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+            <span class="host-sub">Full audit trail + client notification active</span>
+            <button class="btn btn-warn" type="button" id="rcRunShellBtn">Run Command</button>
+          </div>
+        </div>
+        {% endif %}
+      </div>
+
+      <div class="rc-right">
+        <div class="rc-term-head">
+          <div style="min-width:0;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong id="rcJobTitle" style="font-size:0.88rem;">Select a playbook or command</strong>
+              <span class="badge badge-muted" id="rcJobStatusBadge">Idle</span>
+            </div>
+            <div class="host-sub" id="rcJobMeta" style="font-family:'JetBrains Mono',monospace;margin-top:2px;">No job selected</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button class="btn btn-danger" type="button" id="rcStopJobBtn" hidden>Stop Job</button>
+            <button class="btn btn-ghost" type="button" id="rcCopyOutBtn">Copy</button>
+            <button class="btn btn-ghost" type="button" id="rcDownloadOutBtn">Download .txt</button>
+          </div>
+        </div>
+
+        <pre class="rc-output" id="rcOutputPre">Ready. Choose a quick playbook on the left (or custom shell for admins) to execute commands directly on this MiniPC.</pre>
+
+        <div class="section-lbl" style="margin:10px 0 6px;">Recent Jobs on This Device</div>
+        <div class="rc-history" id="rcJobsList"></div>
+      </div>
+    </div>
+  </div>
 
   <!-- Custom Justification & Confirm Modal -->
   <div class="modal" id="confirmModal" role="dialog" aria-modal="true">

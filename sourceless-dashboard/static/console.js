@@ -16,6 +16,14 @@
   let auditHwidFilter = '';
   let inspectedHwid = null;
   let pendingModalCfg = null;
+  let rcHwid = null;
+  let rcPlaybooks = [];
+  let rcCanShell = false;
+  let rcActiveCat = 'all';
+  let rcSelectedParamPb = null;
+  let rcSelectedJobId = null;
+  let rcJobsCache = [];
+  let rcPollTimer = null;
   let auditDebounce = null;
   let lastAuditKey = '';
   const selectedHwids = new Set();
@@ -253,6 +261,13 @@
     document.getElementById('backdrop').classList.remove('open');
     document.getElementById('deviceDrawer').classList.remove('open');
     document.getElementById('confirmModal').classList.remove('open');
+    document.getElementById('remoteConsoleModal')?.classList.remove('open');
+    if (rcPollTimer) {
+      clearInterval(rcPollTimer);
+      rcPollTimer = null;
+    }
+    rcHwid = null;
+    rcSelectedParamPb = null;
     resetUnlockRevealBox();
     pendingModalCfg = null;
   }
@@ -482,6 +497,7 @@
       } else {
         btns += `<button class="btn btn-support" type="button" data-action="request_support" data-hwid="${safeHwid}" ${isOnline && !isRevoked ? '' : 'disabled title="Device is offline or revoked"'}>Request Access</button>`;
       }
+      btns += `<button class="btn btn-primary" type="button" data-action="remote_console" data-hwid="${safeHwid}" ${isRevoked ? 'disabled title="Device is revoked"' : ''}>Terminal</button>`;
       btns += `<button class="btn btn-ghost" type="button" data-action="inspect" data-hwid="${safeHwid}">Details</button>`;
 
       return `
@@ -908,6 +924,8 @@
 
     if (action === 'inspect') {
       openDeviceDrawer(hwid);
+    } else if (action === 'remote_console') {
+      openRemoteConsole(hwid);
     } else if (action === 'reinstate') {
       openActionModal({
         title: 'Reinstate Tamper Seal',
@@ -1239,6 +1257,288 @@
         }
       });
     }
+  });
+
+  // Remote Command Console
+  function getRcReason() {
+    const inp = document.getElementById('rcReasonInput');
+    const val = (inp?.value || '').trim();
+    if (val.length < 4) {
+      showToast('Enter a ticket # or justification (min 4 characters) above first', true);
+      inp?.focus();
+      return null;
+    }
+    return val;
+  }
+
+  function rcStatusBadge(st) {
+    const s = String(st || 'idle').toLowerCase();
+    if (s === 'done') return '<span class="badge badge-secure">Done</span>';
+    if (s === 'running') return '<span class="badge badge-indigo"><span class="spin-ring"></span>Running</span>';
+    if (s === 'queued') return '<span class="badge badge-waiting">Queued</span>';
+    if (s === 'cancelled' || s === 'timeout' || s === 'failed') return `<span class="badge badge-alert">${escapeHtml(s)}</span>`;
+    return `<span class="badge badge-muted">${escapeHtml(s)}</span>`;
+  }
+
+  function renderPlaybooksGrid() {
+    const grid = document.getElementById('rcPlaybooksGrid');
+    if (!grid) return;
+    const filtered = rcPlaybooks.filter((p) => rcActiveCat === 'all' || p.category === rcActiveCat);
+    if (!filtered.length) {
+      grid.innerHTML = '<div class="timeline-empty">No playbooks available in this category.</div>';
+      return;
+    }
+    grid.innerHTML = filtered.map((p) => `
+      <button class="rc-pb-btn" type="button" data-pb-id="${escapeHtml(p.id)}">
+        <span class="rc-pb-title">${escapeHtml(p.label)}</span>
+        <span class="rc-pb-desc">${escapeHtml(p.description)}</span>
+      </button>
+    `).join('');
+  }
+
+  function openPlaybookParamBar(pb) {
+    rcSelectedParamPb = pb;
+    const bar = document.getElementById('rcParamBar');
+    const title = document.getElementById('rcParamTitle');
+    const fieldsEl = document.getElementById('rcParamFields');
+    if (!bar || !fieldsEl) return;
+    if (title) title.textContent = pb.label;
+    fieldsEl.innerHTML = (pb.params || []).map((f) => `
+      <div>
+        <label style="display:block;font-size:0.74rem;color:var(--muted);margin-bottom:4px;">${escapeHtml(f.label || f.name)}</label>
+        <input type="text" data-pb-param="${escapeHtml(f.name)}" placeholder="${escapeHtml(f.placeholder || '')}" value="${escapeHtml(f.default || '')}">
+      </div>
+    `).join('');
+    bar.hidden = false;
+    fieldsEl.querySelector('input')?.focus();
+  }
+
+  function renderRemoteJobsView() {
+    const listEl = document.getElementById('rcJobsList');
+    const preEl = document.getElementById('rcOutputPre');
+    const titleEl = document.getElementById('rcJobTitle');
+    const badgeEl = document.getElementById('rcJobStatusBadge');
+    const metaEl = document.getElementById('rcJobMeta');
+    const stopBtn = document.getElementById('rcStopJobBtn');
+    if (!listEl || !preEl) return;
+
+    if (!rcJobsCache.length) {
+      listEl.innerHTML = '<div class="timeline-empty">No remote jobs executed yet on this MiniPC.</div>';
+      if (titleEl) titleEl.textContent = 'Ready';
+      if (badgeEl) { badgeEl.className = 'badge badge-muted'; badgeEl.textContent = 'Idle'; }
+      if (metaEl) metaEl.textContent = 'Select a playbook on the left to execute';
+      if (stopBtn) stopBtn.hidden = true;
+      return;
+    }
+
+    if (!rcSelectedJobId || !rcJobsCache.some((j) => j.id === rcSelectedJobId)) {
+      rcSelectedJobId = rcJobsCache[0].id;
+    }
+
+    listEl.innerHTML = rcJobsCache.slice(0, 20).map((j) => `
+      <button class="rc-job-row ${j.id === rcSelectedJobId ? 'active' : ''}" type="button" data-rc-job-id="${escapeHtml(j.id)}">
+        <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(j.label || j.playbook_id || j.id)}</div>
+          <div class="host-sub">${escapeHtml(j.actor_name || j.actor)} • ${escapeHtml(j.created_at || '')}</div>
+        </div>
+        ${rcStatusBadge(j.status)}
+      </button>
+    `).join('');
+
+    const cur = rcJobsCache.find((j) => j.id === rcSelectedJobId);
+    if (!cur) return;
+
+    if (titleEl) titleEl.textContent = cur.label || cur.id;
+    if (badgeEl) {
+      const s = String(cur.status || 'queued').toLowerCase();
+      badgeEl.className = 'badge ' + (s === 'done' ? 'badge-secure' : (s === 'running' ? 'badge-indigo' : (s === 'queued' ? 'badge-waiting' : 'badge-alert')));
+      badgeEl.textContent = cur.cancel_requested && s === 'running' ? 'stopping...' : s;
+    }
+    if (metaEl) {
+      const ec = cur.exit_code !== null && cur.exit_code !== undefined ? `exit=${cur.exit_code}` : 'in progress';
+      const dur = cur.started_ts > 0
+        ? `${Math.max(0, Math.round(((cur.finished_ts > 0 ? cur.finished_ts : Date.now() / 1000) - cur.started_ts)))}s`
+        : 'waiting heartbeat';
+      metaEl.textContent = `@${cur.actor} (${cur.run_as}) • ${ec} • ${dur}${cur.truncated ? ' • output capped 512KB' : ''}`;
+    }
+    if (stopBtn) {
+      stopBtn.hidden = !(cur.status === 'queued' || cur.status === 'running');
+      stopBtn.disabled = !!cur.cancel_requested && cur.status === 'running';
+    }
+
+    const wasNearBottom = (preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight) < 40;
+    const text = cur.output || (cur.status === 'queued' ? 'Queued — waiting for next device heartbeat (~2-30s)...' : '(No output yet)');
+    if (preEl.textContent !== text) {
+      preEl.textContent = text;
+      if (wasNearBottom || cur.status === 'running') preEl.scrollTop = preEl.scrollHeight;
+    }
+  }
+
+  async function fetchRemoteJobs(hwid, isBackground = false) {
+    if (!hwid || hwid !== rcHwid) return;
+    try {
+      const headers = { 'Accept': 'application/json' };
+      if (isBackground) headers['X-Background-Poll'] = '1';
+      const res = await fetch('/api/device/' + encodeURIComponent(hwid) + '/jobs', { headers });
+      if (res.status === 401) { window.location.reload(); return; }
+      if (!res.ok) return;
+      const data = await res.json();
+      if (hwid !== rcHwid) return;
+      rcJobsCache = Array.isArray(data.jobs) ? data.jobs : [];
+      renderRemoteJobsView();
+    } catch (_) { }
+  }
+
+  async function queueRemoteJob(payload) {
+    if (!rcHwid) return;
+    const reason = getRcReason();
+    if (!reason) return;
+    const res = await postAdmin('/api/device/' + encodeURIComponent(rcHwid) + '/jobs', {
+      ...payload,
+      reason
+    });
+    if (!res) return;
+    const data = await res.json();
+    if (data && data.job) {
+      rcSelectedJobId = data.job.id;
+      showToast('Command queued for device');
+      await fetchRemoteJobs(rcHwid, false);
+    }
+  }
+
+  async function openRemoteConsole(hwid) {
+    const info = fleetData.clienti[hwid];
+    if (!info) return;
+    document.getElementById('deviceDrawer')?.classList.remove('open');
+    document.getElementById('confirmModal')?.classList.remove('open');
+    rcHwid = hwid;
+    rcSelectedJobId = null;
+    rcSelectedParamPb = null;
+    rcJobsCache = [];
+    const paramBar = document.getElementById('rcParamBar');
+    if (paramBar) paramBar.hidden = true;
+    document.getElementById('rcTitle').textContent = `Remote Console — ${info.client_name || info.hostname || hwid}`;
+    document.getElementById('rcSubtitle').textContent = `${hwid} • ${info.ip || 'no IP'}`;
+    const stBadge = document.getElementById('rcDeviceStateBadge');
+    if (stBadge) {
+      stBadge.className = 'badge ' + (info.online ? 'badge-secure' : 'badge-muted');
+      stBadge.textContent = info.online ? 'Online' : 'Offline';
+    }
+    document.getElementById('backdrop').classList.add('open');
+    document.getElementById('remoteConsoleModal').classList.add('open');
+
+    if (!rcPlaybooks.length) {
+      try {
+        const res = await fetch('/api/remote/playbooks', { headers: { 'Accept': 'application/json' } });
+        if (res.ok) {
+          const d = await res.json();
+          rcPlaybooks = Array.isArray(d.playbooks) ? d.playbooks : [];
+          rcCanShell = !!d.can_shell;
+        }
+      } catch (_) { }
+    }
+    renderPlaybooksGrid();
+    await fetchRemoteJobs(hwid, false);
+    if (rcPollTimer) clearInterval(rcPollTimer);
+    rcPollTimer = setInterval(() => {
+      if (rcHwid && !document.hidden) fetchRemoteJobs(rcHwid, true);
+    }, 2000);
+  }
+
+  document.getElementById('openRemoteConsoleFromDrawerBtn')?.addEventListener('click', () => {
+    if (inspectedHwid) openRemoteConsole(inspectedHwid);
+  });
+
+  document.getElementById('closeRemoteConsoleBtn')?.addEventListener('click', closeAllOverlays);
+
+  document.getElementById('rcCatPills')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-rc-cat]');
+    if (!btn) return;
+    rcActiveCat = btn.getAttribute('data-rc-cat') || 'all';
+    document.querySelectorAll('#rcCatPills .filter-pill').forEach((p) => {
+      p.classList.toggle('active', p.getAttribute('data-rc-cat') === rcActiveCat);
+    });
+    renderPlaybooksGrid();
+  });
+
+  document.getElementById('rcPlaybooksGrid')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-pb-id]');
+    if (!btn) return;
+    const pb = rcPlaybooks.find((p) => p.id === btn.getAttribute('data-pb-id'));
+    if (!pb) return;
+    if (Array.isArray(pb.params) && pb.params.length) {
+      openPlaybookParamBar(pb);
+    } else {
+      const bar = document.getElementById('rcParamBar');
+      if (bar) bar.hidden = true;
+      rcSelectedParamPb = null;
+      queueRemoteJob({ mode: 'playbook', playbook_id: pb.id, params: {} });
+    }
+  });
+
+  document.getElementById('rcParamCancelBtn')?.addEventListener('click', () => {
+    const bar = document.getElementById('rcParamBar');
+    if (bar) bar.hidden = true;
+    rcSelectedParamPb = null;
+  });
+
+  document.getElementById('rcParamRunBtn')?.addEventListener('click', () => {
+    if (!rcSelectedParamPb) return;
+    const params = {};
+    document.querySelectorAll('#rcParamFields [data-pb-param]').forEach((inp) => {
+      params[inp.getAttribute('data-pb-param')] = inp.value.trim();
+    });
+    queueRemoteJob({ mode: 'playbook', playbook_id: rcSelectedParamPb.id, params });
+  });
+
+  document.getElementById('rcRunShellBtn')?.addEventListener('click', () => {
+    if (!rcCanShell && !isAdmin) return;
+    const cmd = (document.getElementById('rcShellInput')?.value || '').trim();
+    const runAs = document.getElementById('rcShellRunAs')?.value || 'root';
+    const maxSec = Number(document.getElementById('rcShellTimeout')?.value || 1800);
+    if (!cmd) { showToast('Enter a shell command first', true); return; }
+    queueRemoteJob({ mode: 'shell', command_text: cmd, run_as: runAs, max_seconds: maxSec });
+  });
+
+  document.getElementById('rcShellInput')?.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      document.getElementById('rcRunShellBtn')?.click();
+    }
+  });
+
+  document.getElementById('rcJobsList')?.addEventListener('click', (e) => {
+    const row = e.target.closest('[data-rc-job-id]');
+    if (!row) return;
+    rcSelectedJobId = row.getAttribute('data-rc-job-id');
+    renderRemoteJobsView();
+  });
+
+  document.getElementById('rcStopJobBtn')?.addEventListener('click', async () => {
+    if (!rcHwid || !rcSelectedJobId) return;
+    const res = await postAdmin('/api/device/' + encodeURIComponent(rcHwid) + '/jobs/' + encodeURIComponent(rcSelectedJobId) + '/cancel', {});
+    if (res) {
+      showToast('Stop signal sent to device');
+      await fetchRemoteJobs(rcHwid, false);
+    }
+  });
+
+  document.getElementById('rcCopyOutBtn')?.addEventListener('click', (e) => {
+    const text = document.getElementById('rcOutputPre')?.textContent || '';
+    copyText(text, 'Command Output', e.currentTarget);
+  });
+
+  document.getElementById('rcDownloadOutBtn')?.addEventListener('click', () => {
+    const text = document.getElementById('rcOutputPre')?.textContent || '';
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `sourceless-job-${rcSelectedJobId || 'output'}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   });
 
   // Modal & Backdrop wiring
