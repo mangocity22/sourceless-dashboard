@@ -258,6 +258,11 @@
     if (meta) meta.textContent = '';
   }
 
+  function closeConfirmModalOnly() {
+    document.getElementById('confirmModal').classList.remove('open');
+    pendingModalCfg = null;
+  }
+
   function closeAllOverlays() {
     document.getElementById('backdrop').classList.remove('open');
     document.getElementById('deviceDrawer').classList.remove('open');
@@ -1024,35 +1029,30 @@
     });
   });
 
-  document.getElementById('revealUnlockKeyBtn')?.addEventListener('click', () => {
+  document.getElementById('revealUnlockKeyBtn')?.addEventListener('click', async () => {
     if (!inspectedHwid) return;
     const target = inspectedHwid;
-    openActionModal({
-      title: 'Reveal 1-Hour Offline Unlock Key',
-      message: `Generate the time-limited root unlock key for ${target}. Revealing this key is logged in the security audit trail.`,
-      confirmLabel: 'Reveal Unlock Key',
-      danger: true,
-      onSubmit: async (reason) => {
-        const res = await postAdmin('/api/device/' + encodeURIComponent(target) + '/unlock_key', { reason });
-        if (!res) return;
-        const payload = await res.json();
-        const box = document.getElementById('unlockKeyRevealBox');
-        const val = document.getElementById('revealedUnlockKeyVal');
-        const meta = document.getElementById('revealedUnlockKeyMeta');
-        if (val) val.textContent = payload.unlock_key || '—';
-        if (meta) {
-          const syncLabel = payload.synced ? 'Synced with device' : 'Pending next heartbeat sync';
-          meta.textContent = `${payload.valid_utc_hour || 'UTC'} • v${payload.version || 1} • ${syncLabel}`;
-        }
-        if (box) box.hidden = false;
-        if (!payload.synced) {
-          showToast('Key revealed (device has not synced this secret version yet)', true);
-        } else {
-          showToast('Device unlock key revealed');
-        }
-        if (inspectedHwid === target) fetchDeviceTimeline(target);
-      }
-    });
+    const res = await postAdmin('/api/device/' + encodeURIComponent(target) + '/unlock_key', {});
+    if (!res) return;
+    const payload = await res.json();
+    const box = document.getElementById('unlockKeyRevealBox');
+    const val = document.getElementById('revealedUnlockKeyVal');
+    const meta = document.getElementById('revealedUnlockKeyMeta');
+    if (val) val.textContent = payload.unlock_key || '—';
+    if (meta) {
+      const syncLabel = payload.synced ? 'Synced with device' : 'Pending next heartbeat sync';
+      meta.textContent = `${payload.valid_utc_hour || 'UTC'} • v${payload.version || 1} • ${syncLabel}`;
+    }
+    if (box) {
+      box.hidden = false;
+      box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    if (!payload.synced) {
+      showToast('Key revealed (device has not synced this secret version yet)', true);
+    } else {
+      showToast('Device unlock key revealed');
+    }
+    if (inspectedHwid === target) fetchDeviceTimeline(target);
   });
 
   document.getElementById('copyRevealedUnlockBtn')?.addEventListener('click', (e) => {
@@ -1560,7 +1560,10 @@
   // Modal & Backdrop wiring
   document.getElementById('backdrop')?.addEventListener('click', closeAllOverlays);
   document.getElementById('closeDeviceDrawer')?.addEventListener('click', closeAllOverlays);
-  document.getElementById('modalCancel')?.addEventListener('click', closeAllOverlays);
+  document.getElementById('modalCancel')?.addEventListener('click', () => {
+    if (pendingModalCfg?.keepDrawerOpen) closeConfirmModalOnly();
+    else closeAllOverlays();
+  });
   document.getElementById('modalReasonInput')?.addEventListener('input', validateModalState);
   document.getElementById('modalPasswordInput')?.addEventListener('input', validateModalState);
   document.getElementById('modalConfirm')?.addEventListener('click', async () => {
@@ -1568,7 +1571,9 @@
     const reason = (document.getElementById('modalReasonInput').value || '').trim();
     const password = document.getElementById('modalPasswordInput').value || '';
     const handler = pendingModalCfg.onSubmit;
-    closeAllOverlays();
+    const keepDrawer = !!pendingModalCfg.keepDrawerOpen;
+    if (keepDrawer) closeConfirmModalOnly();
+    else closeAllOverlays();
     if (handler) await handler(reason, password);
   });
 

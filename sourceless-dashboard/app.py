@@ -1760,9 +1760,7 @@ def api_device_unlock_key(hwid):
     if not is_valid_hwid(hwid):
         return jsonify({"error": "Invalid HWID"}), 400
     data = request.get_json(silent=True) or {}
-    reason, err = require_reason(data)
-    if err:
-        return err
+    reason = str(data.get("reason", "")).strip()[:400]
 
     with store.write_tx():
         client = store.get_client(hwid)
