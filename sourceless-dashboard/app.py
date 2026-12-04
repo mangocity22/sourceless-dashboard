@@ -1857,6 +1857,62 @@ def api_remote_playbooks():
     ), 200
 
 
+@app.route("/api/device/<hwid>/console_session", methods=["POST"])
+@login_required
+@csrf_protected
+def api_device_console_session(hwid):
+    if not is_valid_hwid(hwid):
+        return jsonify({"error": "Invalid HWID"}), 400
+    data = request.get_json(silent=True) or {}
+    action = str(data.get("action") or "open").strip().lower()
+    if action not in ("open", "close"):
+        return jsonify({"error": "Invalid session action"}), 400
+
+    client = store.get_client(hwid)
+    if not client:
+        return jsonify({"error": "Client not found"}), 404
+    if client.get("revoked"):
+        return jsonify({"error": "Device is revoked"}), 403
+
+    u = g.current_user
+    actor_name = u.get("full_name") or u["username"]
+    if action == "open":
+        fleet_cache.push_remote_notice(
+            hwid,
+            "SourceLess Remote Maintenance",
+            f"Support operator {actor_name} opened a remote command session on this device.",
+            ttl=120,
+        )
+        fleet_cache.mark_remote_console_active(hwid, True, ttl=180)
+        append_audit(
+            "remote_console_opened",
+            hwid,
+            client.get("hostname", hwid),
+            get_client_ip(),
+            f"Operator '{u['username']}' opened Remote Command Console for device",
+            "info",
+            category="remote",
+        )
+    else:
+        fleet_cache.push_remote_notice(
+            hwid,
+            "SourceLess Remote Maintenance",
+            f"Support operator {actor_name} closed the remote command session.",
+            ttl=120,
+        )
+        fleet_cache.mark_remote_console_active(hwid, False)
+        append_audit(
+            "remote_console_closed",
+            hwid,
+            client.get("hostname", hwid),
+            get_client_ip(),
+            f"Operator '{u['username']}' closed Remote Command Console for device",
+            "info",
+            category="remote",
+        )
+    return jsonify({"status": "ok", "action": action}), 200
+
+
 @app.route("/api/device/<hwid>/jobs", methods=["GET", "POST"])
 @login_required
 def api_device_jobs(hwid):
@@ -2443,10 +2499,20 @@ def report_status():
         or fleet_cache.should_flush_to_db(hwid)
     )
 
+    remote_notice = fleet_cache.pop_remote_notice(hwid)
+    console_active = fleet_cache.is_remote_console_active(hwid)
+
     if not needs_db_write:
         fleet_cache.record_heartbeat(hwid, hb_payload)
-        fast_poll = bool(active_remote_job) or store.has_recent_or_active_remote_job(hwid)
+        fast_poll = (
+            bool(active_remote_job)
+            or console_active
+            or bool(remote_notice)
+            or store.has_recent_or_active_remote_job(hwid)
+        )
         resp_fast = {"message": "Status received", "command": "none"}
+        if remote_notice:
+            resp_fast["remote_notice"] = remote_notice
         if fast_poll:
             resp_fast["fast_poll"] = True
         return jsonify(resp_fast), 200
@@ -2640,7 +2706,15 @@ def report_status():
         resp_payload["remote_job"] = dispatch_remote_job
     if cancel_remote_job_id:
         resp_payload["cancel_job_id"] = cancel_remote_job_id
-    if dispatch_remote_job or cancel_remote_job_id or store.has_recent_or_active_remote_job(hwid):
+    if remote_notice:
+        resp_payload["remote_notice"] = remote_notice
+    if (
+        dispatch_remote_job
+        or cancel_remote_job_id
+        or console_active
+        or bool(remote_notice)
+        or store.has_recent_or_active_remote_job(hwid)
+    ):
         resp_payload["fast_poll"] = True
     return jsonify(resp_payload), 200
 

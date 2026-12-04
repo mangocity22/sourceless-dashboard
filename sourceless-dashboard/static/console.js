@@ -17,6 +17,7 @@
   let inspectedHwid = null;
   let pendingModalCfg = null;
   let rcHwid = null;
+  let rcSessionNotifiedHwid = null;
   let rcPlaybooks = [];
   let rcCanShell = false;
   let rcActiveCat = 'all';
@@ -265,6 +266,15 @@
     if (rcPollTimer) {
       clearInterval(rcPollTimer);
       rcPollTimer = null;
+    }
+    if (rcSessionNotifiedHwid) {
+      const closedHwid = rcSessionNotifiedHwid;
+      rcSessionNotifiedHwid = null;
+      fetch('/api/device/' + encodeURIComponent(closedHwid) + '/console_session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+        body: JSON.stringify({ action: 'close' })
+      }).catch(() => {});
     }
     rcHwid = null;
     rcSelectedParamPb = null;
@@ -1427,6 +1437,11 @@
     }
     document.getElementById('backdrop').classList.add('open');
     document.getElementById('remoteConsoleModal').classList.add('open');
+
+    if (rcSessionNotifiedHwid !== hwid) {
+      rcSessionNotifiedHwid = hwid;
+      postAdmin('/api/device/' + encodeURIComponent(hwid) + '/console_session', { action: 'open' }).catch(() => {});
+    }
 
     if (!rcPlaybooks.length) {
       try {

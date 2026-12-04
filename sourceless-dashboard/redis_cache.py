@@ -39,6 +39,8 @@ class FleetRedisCache:
         self._local_snapshot_ts = 0.0
         self._local_snapshot = None
         self._local_rl = {}
+        self._local_notices = {}
+        self._local_console = {}
 
         if self.redis_url and _redis_pkg is not None:
             try:
@@ -279,3 +281,93 @@ class FleetRedisCache:
             except Exception:
                 return False
         return True
+
+    @staticmethod
+    def _notice_key(hwid):
+        return f"sl:rnotice:{hwid}"
+
+    @staticmethod
+    def _console_key(hwid):
+        return f"sl:rconsole:{hwid}"
+
+    def push_remote_notice(self, hwid, title, body, ttl=120):
+        """Stores a one-shot remote maintenance notification for next device heartbeat."""
+        if not hwid:
+            return False
+        payload = {"title": str(title)[:120], "body": str(body)[:240]}
+        key = self._notice_key(hwid)
+        if self._client is not None:
+            try:
+                self._client.set(key, json.dumps(payload), ex=max(30, int(ttl)))
+                return True
+            except Exception:
+                pass
+        with self._local_lock:
+            self._local_notices[key] = (payload, time.time() + max(30, int(ttl)))
+        return True
+
+    def pop_remote_notice(self, hwid):
+        """Atomically pops and returns any pending remote notice for hwid, or None."""
+        if not hwid:
+            return None
+        key = self._notice_key(hwid)
+        if self._client is not None:
+            try:
+                pipe = self._client.pipeline(transaction=True)
+                pipe.get(key)
+                pipe.delete(key)
+                raw, _ = pipe.execute()
+                if raw:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        return data
+                return None
+            except Exception:
+                pass
+        now = time.time()
+        with self._local_lock:
+            entry = self._local_notices.pop(key, None)
+            if not entry:
+                return None
+            payload, exp = entry
+            return payload if exp > now else None
+
+    def mark_remote_console_active(self, hwid, active=True, ttl=180):
+        if not hwid:
+            return False
+        key = self._console_key(hwid)
+        if not active:
+            with self._local_lock:
+                self._local_console.pop(key, None)
+            if self._client is not None:
+                try:
+                    self._client.delete(key)
+                except Exception:
+                    pass
+            return True
+        if self._client is not None:
+            try:
+                self._client.set(key, "1", ex=max(30, int(ttl)))
+                return True
+            except Exception:
+                pass
+        with self._local_lock:
+            self._local_console[key] = time.time() + max(30, int(ttl))
+        return True
+
+    def is_remote_console_active(self, hwid):
+        if not hwid:
+            return False
+        key = self._console_key(hwid)
+        if self._client is not None:
+            try:
+                return int(self._client.exists(key)) > 0
+            except Exception:
+                pass
+        now = time.time()
+        with self._local_lock:
+            exp = self._local_console.get(key, 0.0)
+            if exp <= now:
+                self._local_console.pop(key, None)
+                return False
+            return True
