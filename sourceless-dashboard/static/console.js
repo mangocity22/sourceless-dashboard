@@ -1363,7 +1363,8 @@
     }
     if (stopBtn) {
       stopBtn.hidden = !(cur.status === 'queued' || cur.status === 'running');
-      stopBtn.disabled = !!cur.cancel_requested && cur.status === 'running';
+      stopBtn.disabled = false;
+      stopBtn.textContent = (cur.cancel_requested && cur.status === 'running') ? 'Force Cancel' : 'Stop Job';
     }
 
     const wasNearBottom = (preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight) < 40;

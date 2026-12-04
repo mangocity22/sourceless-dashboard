@@ -1538,11 +1538,24 @@ class DashboardStore:
                     (now, now, job_id, hwid),
                 )
             elif st == "running":
-                self._exec(
-                    conn,
-                    "UPDATE remote_jobs SET cancel_requested = 1, updated_ts = ? WHERE id = ? AND hwid = ?;",
-                    (now, job_id, hwid),
-                )
+                if bool(row["cancel_requested"]):
+                    new_out = (row["output"] or "") + "\n[Force-cancelled by operator]"
+                    self._exec(
+                        conn,
+                        """
+                        UPDATE remote_jobs
+                        SET status = 'cancelled', cancel_requested = 1, exit_code = -15,
+                            output = ?, finished_ts = ?, updated_ts = ?
+                        WHERE id = ? AND hwid = ?;
+                        """,
+                        (new_out, now, now, job_id, hwid),
+                    )
+                else:
+                    self._exec(
+                        conn,
+                        "UPDATE remote_jobs SET cancel_requested = 1, updated_ts = ? WHERE id = ? AND hwid = ?;",
+                        (now, job_id, hwid),
+                    )
             updated = self._exec(conn, "SELECT * FROM remote_jobs WHERE id = ?;", (job_id,)).fetchone()
             return self._row_to_remote_job(updated) if updated else None
 
